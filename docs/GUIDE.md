@@ -327,7 +327,9 @@ Prerequisites:
 | BlackHole 2ch | WhatsApp to the agent (`wa` sets it as the call's **Speaker**) |
 | BlackHole 16ch | the agent to WhatsApp (`wa` sets it as the call's **Microphone**) |
 
-`wa` switches the devices in the Call menu of the ongoing call, not in the Mac settings. The rest of the system keeps its usual microphone and speaker.
+WhatsApp Desktop leaves virtual devices out of Call > Microphone and Call > Speaker: it skips CoreAudio devices whose transport type is `virt`, and BlackHole is one of them. Installing the cables, restarting `coreaudiod` or reopening the app does not change that. So, for the length of the call, `wa` makes BlackHole 16ch the Mac's default input and BlackHole 2ch the default output (through CoreAudio, no `sudo`), and picks "Use system setting" (pt-BR: "Usar a configuração do sistema") in both submenus. If a future WhatsApp lists the cables, `wa` picks them in the menu directly.
+
+While the call lasts, other apps also use BlackHole as their default microphone and speaker. When the call ends, `wa` puts the previous devices back, also after an error or Ctrl-C. A device you picked by hand during the call stays. If `wa` is killed before it can restore them, the devices it switched are saved in `~/.local/share/wa-mac/audio-route.json` and the next `wa voice-call` restores them first. You can also set them back in System Settings > Sound.
 
 How the agent behaves:
 
@@ -340,13 +342,14 @@ How the agent behaves:
 Flow:
 
 1. Checks the cables and the key. Without them, nothing happens.
-2. Calls (like `wa call`) and checks "End Call".
-3. In the Call menu, sets Microphone to BlackHole 16ch and Speaker to BlackHole 2ch.
-4. Bridges the audio: BlackHole 2ch to PCM16 24 kHz to the Realtime API (WebSocket), and the reply audio back to BlackHole 16ch (with resampling). The agent speaks when the person answers and says something (server-side voice detection). If the person interrupts, the agent's audio stops.
-5. At the end (the agent called `end_call`, time ran out, the connection dropped or an error happened), it **always** clicks Call > End Call, even after an error.
-6. Saves `~/.local/share/wa-mac/calls/<date>.json` (outside the repository; change it with `WA_CALLS_DIR`) with the recipient, goal, model, transcript (person and assistant), result and how the call ended, and returns a summary and the file path.
+2. Makes BlackHole 16ch the Mac's default input and BlackHole 2ch the default output, saving the previous ones.
+3. Calls (like `wa call`) and checks "End Call".
+4. In the Call menu, sets Microphone to BlackHole 16ch and Speaker to BlackHole 2ch, or to "Use system setting" when WhatsApp does not list them.
+5. Bridges the audio: BlackHole 2ch to PCM16 24 kHz to the Realtime API (WebSocket), and the reply audio back to BlackHole 16ch (with resampling). The agent speaks when the person answers and says something (server-side voice detection). If the person interrupts, the agent's audio stops.
+6. At the end (the agent called `end_call`, time ran out, the connection dropped or an error happened), it **always** clicks Call > End Call, even after an error, and then restores the Mac's default devices.
+7. Saves `~/.local/share/wa-mac/calls/<date>.json` (outside the repository; change it with `WA_CALLS_DIR`) with the recipient, goal, model, transcript (person and assistant), result, how the call ended, the devices switched (`system_audio`) and whether they came back (`audio_restored`), and returns a summary and the file path.
 
-`--monitor` mirrors both sides to the default speaker so you can hear the call. Use headphones with `voice-test`, so the agent does not hear itself.
+`--monitor` mirrors both sides to the speaker that was the default before the call, so you can hear it. Use headphones with `voice-test`, so the agent does not hear itself.
 
 ## 5. Companion mode (GoWA, experimental)
 

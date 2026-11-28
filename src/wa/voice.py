@@ -4,6 +4,14 @@ Audio (two BlackHole virtual cables):
 - WhatsApp > Speaker    = BlackHole 2ch  -> the agent listens here (input);
 - WhatsApp > Microphone = BlackHole 16ch -> the agent speaks here (output).
 
+WhatsApp Desktop leaves virtual devices out of Call > Microphone and Call > Speaker
+(it skips devices whose CoreAudio transport type is `virt`, which BlackHole reports).
+So, during the call, the macOS default input becomes BlackHole 16ch and the default
+output BlackHole 2ch, and WhatsApp's "Use system setting" item carries them into the
+call. The previous defaults come back at the end, also on errors and Ctrl-C; if the
+process dies before that, the next `wa voice-call` puts them back first. When the
+device does show up in the menu, it is picked there directly.
+
 The agent introduces itself as the assistant of whoever uses `wa` (name in
 WA_OWNER_NAME; without it, as "a virtual assistant"), follows the goal, has the
 `end_call` tool and respects the time limit. The spoken language comes from
@@ -153,6 +161,100 @@ def check_blackhole(devices: list[dict]) -> dict:
             install=BREW_CMD,
         )
     return {"input": have_in, "output": have_out}
+
+
+# ------------------------------------------------------------ macOS default devices
+
+
+def route_state_path() -> Path:
+    return calls_dir().parent / "audio-route.json"
+
+
+class SystemAudioRoute:
+    """Points the macOS default input/output at the BlackHole cables and puts the
+    previous devices back. `backend` has devices(), get_default(kind) and
+    set_default(kind, id) (the real one is `coreaudio.CoreAudio`)."""
+
+    def __init__(self, backend=None, state_path: Path | None = None):
+        if backend is None:
+            from .coreaudio import CoreAudio
+
+            backend = CoreAudio()
+        self.backend = backend
+        self.state_path = state_path or route_state_path()
+        self.saved: dict[str, dict] = {}  # kind -> {"uid", "name", "set_uid", "set_name"}
+
+    def _by_uid(self, uid: str):
+        return next((d for d in self.backend.devices() if d.uid == uid), None)
+
+    def _by_name(self, fragment: str, kind: str):
+        frag = fragment.casefold()
+        ok = (lambda d: d.inputs) if kind == "input" else (lambda d: d.outputs)
+        return next((d for d in self.backend.devices() if frag in d.name.casefold() and ok(d)), None)
+
+    def _current(self, kind: str):
+        cur = self.backend.get_default(kind)
+        return next((d for d in self.backend.devices() if d.id == cur), None)
+
+    def switch(self, input_name: str, output_name: str) -> dict:
+        """Default input -> `input_name`, default output -> `output_name`."""
+        changes = {}
+        for kind, name in (("input", input_name), ("output", output_name)):
+            target = self._by_name(name, kind)
+            if target is None:
+                raise MissingDependency(f"Audio device {name!r} not found in CoreAudio.", missing=[name], install=BREW_CMD)
+            prev = self._current(kind)
+            changes[kind] = {"from": prev.name if prev else None, "to": target.name}
+            if prev is not None and prev.id == target.id:
+                continue
+            self.saved[kind] = {"uid": prev.uid if prev else None, "name": prev.name if prev else None,
+                                "set_uid": target.uid, "set_name": target.name}
+            self._persist()  # before the change: a crash still leaves a way back
+            self.backend.set_default(kind, target.id)
+        return changes
+
+    def restore(self) -> dict:
+        """Put back what switch() changed, unless someone picked another device meanwhile."""
+        out = {}
+        for kind, info in list(self.saved.items()):
+            out[kind] = self._restore_one(kind, info)
+            self.saved.pop(kind, None)
+        self._persist()
+        return out
+
+    def _restore_one(self, kind: str, info: dict) -> dict:
+        try:
+            cur = self._current(kind)
+            if cur is not None and cur.uid != info.get("set_uid"):
+                return {"restored": False, "reason": "changed_meanwhile", "current": cur.name}
+            prev = self._by_uid(info["uid"]) if info.get("uid") else None
+            if prev is None:
+                return {"restored": False, "reason": "previous_device_gone", "previous": info.get("name")}
+            self.backend.set_default(kind, prev.id)
+            return {"restored": True, "to": prev.name}
+        except Exception as exc:  # never let the restore hide the call result
+            return {"restored": False, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+    def _persist(self) -> None:
+        try:
+            if self.saved:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                self.state_path.write_text(json.dumps(self.saved, ensure_ascii=False, indent=2), encoding="utf-8")
+            elif self.state_path.exists():
+                self.state_path.unlink()
+        except OSError:
+            pass
+
+    def recover(self) -> dict | None:
+        """Restore what an earlier run left switched (it died before restoring)."""
+        try:
+            saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(saved, dict) or not saved:
+            return None
+        self.saved = {k: v for k, v in saved.items() if k in ("input", "output") and isinstance(v, dict)}
+        return self.restore()
 
 
 # ------------------------------------------------------------ resampling
@@ -310,13 +412,15 @@ class SoundDeviceBridge(AudioBridge):
     """Device input -> agent; agent -> output. `monitor` mirrors both sides to the
     default speaker."""
 
-    def __init__(self, input_device=None, output_device=None, monitor: bool = False, blocksize_ms: int = 20):
+    def __init__(self, input_device=None, output_device=None, monitor: bool = False, blocksize_ms: int = 20,
+                 monitor_device=None):
         import sounddevice as sd
 
         self.sd = sd
         self.input_device = input_device
         self.output_device = output_device
         self.monitor = monitor
+        self.monitor_device = monitor_device  # None = the default output
         self.blocksize_ms = blocksize_ms
         self.out_ring = _Ring()
         self.mon_ring = _Ring()
@@ -348,13 +452,13 @@ class SoundDeviceBridge(AudioBridge):
         self.streams.append(sd.OutputStream(device=self.output_device, channels=1, samplerate=self.out_rate, dtype="int16",
                                             blocksize=int(self.out_rate * self.blocksize_ms / 1000), callback=out_cb))
         if self.monitor:
-            mon_rate = self._rate(None, "output")
+            mon_rate = self._rate(self.monitor_device, "output")
             self.mon_rate = mon_rate
 
             def mon_cb(outdata, frames, t, status):
                 outdata[:] = _bytes_to_frames(self.mon_ring.pull(frames * 2), outdata.shape)
 
-            self.streams.append(sd.OutputStream(device=None, channels=1, samplerate=mon_rate, dtype="int16",
+            self.streams.append(sd.OutputStream(device=self.monitor_device, channels=1, samplerate=mon_rate, dtype="int16",
                                                 blocksize=int(mon_rate * self.blocksize_ms / 1000), callback=mon_cb))
         for s in self.streams:
             s.start()
@@ -570,6 +674,7 @@ class VoiceDeps:
     key: Callable[[Mapping[str, str]], str | None] = get_api_key
     list_models: Callable[[str], list[str]] = _http_models
     make_bridge: Callable[..., AudioBridge] = SoundDeviceBridge
+    make_route: Callable[[], SystemAudioRoute] | None = SystemAudioRoute
     connect: Callable[[str, str], Awaitable[Any]] = _ws_connect
     ui: Any = None
     save_dir: Path | None = None
@@ -592,7 +697,9 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
         "monitor": monitor,
         "plan": [
             f"call {rec['phone']} (menu Chat > Voice call)",
-            f"Call menu: Microphone = {DEV_OUT}, Speaker = {DEV_IN}",
+            f"macOS default input = {DEV_OUT}, default output = {DEV_IN} (restored at the end)",
+            f"Call menu: Microphone = {DEV_OUT}, Speaker = {DEV_IN} "
+            "(or \"Use system setting\" when WhatsApp hides the virtual device)",
             "audio bridge with the OpenAI Realtime API",
             "hang up through Call > End Call",
             f"save the transcript to {calls_dir()}",
@@ -613,35 +720,57 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
     model = choose_model(env, key, deps.list_models)
 
     ui = deps.ui or actions.WhatsAppUI()
-    call = actions.start_call(wa, to, "voice", confirm=True, env=env, ui=ui)
+    route = deps.make_route() if deps.make_route else None
     record: dict = {"kind": "whatsapp_call", "to": rec, "goal": goal, "model": model["model"],
-                    "max_minutes": max_minutes, "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                    "call": {k: call.get(k) for k in ("started", "verified", "reason")}}
+                    "max_minutes": max_minutes, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    call: dict = {}
     try:
+        if route is not None:
+            leftover = route.recover()
+            if leftover:
+                record["recovered_audio_route"] = leftover
+            # Before the call: WhatsApp opens the default devices when the call starts.
+            record["system_audio"] = route.switch(DEV_OUT, DEV_IN)
+        call = actions.start_call(wa, to, "voice", confirm=True, env=env, ui=ui)
+        record["call"] = {k: call.get(k) for k in ("started", "verified", "reason")}
         if not call.get("started"):
             record["ended_by"] = "call_not_started"
         else:
             record["devices"] = {
-                "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, DEV_OUT),
-                "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, DEV_IN),
+                "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, DEV_OUT,
+                                                         fallback_system=route is not None),
+                "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, DEV_IN,
+                                                      fallback_system=route is not None),
             }
-            bridge = deps.make_bridge(input_device=idx["input"], output_device=idx["output"], monitor=monitor)
+            monitor_dev = None
+            if monitor and record.get("system_audio"):
+                # the default output is now BlackHole 2ch: mirror to the speaker used before
+                prev = (record["system_audio"].get("output") or {}).get("from")
+                monitor_dev = find_device(devices, prev, "output") if prev else None
+            bridge = deps.make_bridge(input_device=idx["input"], output_device=idx["output"], monitor=monitor,
+                                      **({"monitor_device": monitor_dev} if monitor_dev is not None else {}))
             session = VoiceSession(goal, max_minutes, model["model"], key, bridge, connect=deps.connect, clock=deps.clock,
                                    owner=owner_name(env), language=voice_language(env))
             record.update(asyncio.run(session.run()))
     except WAError as exc:
         record["error"] = exc.to_dict()
         record.setdefault("ended_by", "error")
+    except KeyboardInterrupt:
+        record.setdefault("ended_by", "interrupted")
     except Exception as exc:  # network, audio: hang up anyway
         record["error"] = {"error": "voice_session_failed", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
         record.setdefault("ended_by", "error")
     finally:
-        if call.get("started"):
-            try:
-                hung = actions.hangup(confirm=True, env=env, ui=ui)
-                record["hangup"] = {k: hung.get(k) for k in ("done", "verified", "reason")}
-            except WAError as exc:
-                record["hangup"] = exc.to_dict()
+        try:
+            if call.get("started"):
+                try:
+                    hung = actions.hangup(confirm=True, env=env, ui=ui)
+                    record["hangup"] = {k: hung.get(k) for k in ("done", "verified", "reason")}
+                except WAError as exc:
+                    record["hangup"] = exc.to_dict()
+        finally:
+            if route is not None:
+                record["audio_restored"] = route.restore()
     record["ended_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     return _finish(record, deps, {"mode": "executed", "called": bool(call.get("started"))})
 
@@ -658,7 +787,7 @@ def _finish(record: dict, deps: VoiceDeps, out: dict) -> dict:
             "record_path": str(path),
         }
     )
-    for k in ("error", "hangup", "devices", "model"):
+    for k in ("error", "hangup", "devices", "model", "system_audio", "audio_restored", "recovered_audio_route"):
         if k in record:
             out[k] = record[k]
     return out
