@@ -28,10 +28,12 @@ import asyncio
 import base64
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -864,62 +866,128 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
     model = choose_model(env, key, deps.list_models)
 
     ui = deps.ui or actions.WhatsAppUI()
-    route = deps.make_route() if use_route else None
-    record: dict = {"kind": "whatsapp_call", "to": rec, "goal": goal, "model": model["model"],
-                    "max_minutes": max_minutes, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
-    call: dict = {}
-    try:
-        if route is not None:
-            leftover = route.recover()
-            if leftover:
-                record["recovered_audio_route"] = leftover
-            # Before the call: WhatsApp opens the default devices when the call starts.
-            record["system_audio"] = route.switch(dev_out, dev_in)
-        call = actions.start_call(wa, to, "voice", confirm=True, env=env, ui=ui)
-        record["call"] = {k: call.get(k) for k in ("started", "verified", "reason")}
-        if not call.get("started"):
-            record["ended_by"] = "call_not_started"
-        else:
-            record["devices"] = {
-                "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, dev_out,
-                                                         fallback_system=route is not None),
-                "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, dev_in,
-                                                      fallback_system=route is not None),
-            }
-            if not _truthy(env.get("WA_VOICE_SKIP_ROUTE_CHECK")):
-                check_call_route(record["devices"], dev_in, dev_out)
-            monitor_dev = None
-            if monitor and record.get("system_audio"):
-                # the default output is now BlackHole 2ch: mirror to the speaker used before
-                prev = (record["system_audio"].get("output") or {}).get("from")
-                monitor_dev = find_device(devices, prev, "output") if prev else None
-            bridge = deps.make_bridge(input_device=idx["input"], output_device=idx["output"], monitor=monitor,
-                                      **({"monitor_device": monitor_dev} if monitor_dev is not None else {}))
-            session = VoiceSession(goal, max_minutes, model["model"], key, bridge, connect=deps.connect, clock=deps.clock,
-                                   owner=owner_name(env), language=voice_language(env),
-                                   call_alive=lambda: actions.call_active(ui))
-            record.update(asyncio.run(session.run()))
-    except WAError as exc:
-        record["error"] = exc.to_dict()
-        record.setdefault("ended_by", "error")
-    except KeyboardInterrupt:
-        record.setdefault("ended_by", "interrupted")
-    except Exception as exc:  # network, audio: hang up anyway
-        record["error"] = {"error": "voice_session_failed", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
-        record.setdefault("ended_by", "error")
-    finally:
+    with _signals_raise_interrupt():
+        route = deps.make_route() if use_route else None
+        record: dict = {"kind": "whatsapp_call", "to": rec, "goal": goal, "model": model["model"],
+                        "max_minutes": max_minutes, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+        call: dict = {}
         try:
-            if call.get("started"):
-                try:
-                    hung = actions.hangup(confirm=True, env=env, ui=ui)
-                    record["hangup"] = {k: hung.get(k) for k in ("done", "verified", "reason")}
-                except WAError as exc:
-                    record["hangup"] = exc.to_dict()
-        finally:
             if route is not None:
-                record["audio_restored"] = route.restore()
+                leftover = route.recover()
+                if leftover:
+                    record["recovered_audio_route"] = leftover
+                # Before the call: WhatsApp opens the default devices when the call starts.
+                record["system_audio"] = route.switch(dev_out, dev_in)
+            _ACTIVE_CALL.update(ui=ui, env=env, route=route)
+            call = actions.start_call(wa, to, "voice", confirm=True, env=env, ui=ui)
+            _ACTIVE_CALL["call"] = call
+            record["call"] = {k: call.get(k) for k in ("started", "verified", "reason")}
+            if not call.get("started"):
+                record["ended_by"] = "call_not_started"
+            else:
+                record["devices"] = {
+                    "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, dev_out,
+                                                             fallback_system=route is not None),
+                    "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, dev_in,
+                                                          fallback_system=route is not None),
+                }
+                if not _truthy(env.get("WA_VOICE_SKIP_ROUTE_CHECK")):
+                    check_call_route(record["devices"], dev_in, dev_out)
+                monitor_dev = None
+                if monitor and record.get("system_audio"):
+                    # the default output is now BlackHole 2ch: mirror to the speaker used before
+                    prev = (record["system_audio"].get("output") or {}).get("from")
+                    monitor_dev = find_device(devices, prev, "output") if prev else None
+                bridge = deps.make_bridge(input_device=idx["input"], output_device=idx["output"], monitor=monitor,
+                                          **({"monitor_device": monitor_dev} if monitor_dev is not None else {}))
+                session = VoiceSession(goal, max_minutes, model["model"], key, bridge, connect=deps.connect, clock=deps.clock,
+                                       owner=owner_name(env), language=voice_language(env),
+                                       call_alive=lambda: actions.call_active(ui))
+                record.update(asyncio.run(session.run()))
+        except WAError as exc:
+            record["error"] = exc.to_dict()
+            record.setdefault("ended_by", "error")
+        except KeyboardInterrupt as exc:
+            record.setdefault("ended_by", "interrupted")
+            if exc.args:
+                record["signal"] = str(exc.args[0])
+        except Exception as exc:  # network, audio: hang up anyway
+            record["error"] = {"error": "voice_session_failed", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            record.setdefault("ended_by", "error")
+        finally:
+            try:
+                if call.get("started"):
+                    try:
+                        hung = actions.hangup(confirm=True, env=env, ui=ui)
+                        record["hangup"] = {k: hung.get(k) for k in ("done", "verified", "reason")}
+                    except WAError as exc:
+                        record["hangup"] = exc.to_dict()
+            finally:
+                _ACTIVE_CALL.clear()
+                if route is not None:
+                    record["audio_restored"] = route.restore()
     record["ended_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     return _finish(record, deps, {"mode": "executed", "called": bool(call.get("started"))})
+
+
+# The call voice_call() is running, so a signal handler elsewhere (wa-mcp) can end it.
+_ACTIVE_CALL: dict = {}
+_EXIT_SIGNALS = tuple(getattr(signal, n) for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n))
+
+
+@contextmanager
+def _signals_raise_interrupt():
+    """SIGTERM/SIGHUP behave like Ctrl-C while the call runs, so the hangup and the
+    restore of the macOS default devices still happen. Only the first signal counts;
+    later ones are ignored so they cannot cut the cleanup short. Main thread only
+    (Python delivers signals there); elsewhere wa-mcp's handler covers it."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    fired = []
+
+    def handler(signum, frame):
+        if fired:
+            return
+        fired.append(signum)
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    old = {}
+    for sig in _EXIT_SIGNALS:
+        try:
+            old[sig] = signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+    try:
+        yield
+    finally:
+        for sig, prev in old.items():
+            signal.signal(sig, prev)
+
+
+def abort_active_call(make_route: Callable[[], SystemAudioRoute] | None = SystemAudioRoute) -> dict:
+    """Best effort, for a process that is about to die: hang up the call voice_call() is
+    running and put the macOS default devices back (from memory, or from the state file
+    an earlier run left)."""
+    from . import actions
+
+    out: dict = {}
+    active = dict(_ACTIVE_CALL)
+    if active.get("call", {}).get("started"):
+        try:
+            hung = actions.hangup(confirm=True, env=active.get("env"), ui=active.get("ui"))
+            out["hangup"] = {k: hung.get(k) for k in ("done", "verified", "reason")}
+        except Exception as exc:
+            out["hangup"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    try:
+        route = active.get("route")
+        if route is not None:
+            out["audio_restored"] = route.restore()
+        elif make_route is not None:
+            out["audio_restored"] = make_route().recover()
+    except Exception as exc:
+        out["audio_restored"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    return out
 
 
 def _truthy(value: str | None) -> bool:

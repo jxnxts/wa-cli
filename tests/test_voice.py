@@ -376,9 +376,9 @@ def test_cli_and_mcp_voice(data_dir, tmp_path, capsys, monkeypatch):
     rc = cli.run(["voice-call", "--to", "bruno", "--goal", "x", "--confirm"])
     out = json.loads(capsys.readouterr().out)
     assert rc == 1 and out["error"] == "action_refused"
-    assert mcp_server.wa_voice_call("bruno", "x", confirm=True)["error"] == "action_refused"
+    assert asyncio.run(mcp_server.wa_voice_call("bruno", "x", confirm=True))["error"] == "action_refused"
     monkeypatch.setenv("WA_ALLOW_CALLS", "1")
-    res = mcp_server.wa_voice_call("bruno", "x", max_minutes=1, confirm=True)
+    res = asyncio.run(mcp_server.wa_voice_call("bruno", "x", max_minutes=1, confirm=True))  # inside a running loop
     assert res["called"] is True and res["summary"]
     assert fake.clicked[0] == "Ligação de voz"
 
@@ -724,3 +724,52 @@ def test_cables_script_is_valid_bash():
     assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
     text = script.read_text()
     assert "kAudioDeviceTransportTypePCI" in text and "WA-Listen" in text and "WA-Speak" in text
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_voice_call_restores_on_sigterm_and_sighup(wa, data_dir, tmp_path, signame):
+    import os
+    import signal
+
+    sig = getattr(signal, signame)
+    before = signal.getsignal(sig)
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES, devices_mic=HIDDEN_MIC, devices_out=HIDDEN_OUT)
+    audio = FakeCoreAudio()
+    d = deps_for(tmp_path, FakeWS([]), ui=make_ui(fake, FakeClock()), audio=audio)
+
+    async def killed(url, key):
+        os.kill(os.getpid(), sig)  # e.g. the bot or the terminal ends the process
+        await asyncio.sleep(1)
+        raise AssertionError("the signal should have interrupted the session")
+
+    d.connect = killed
+    out = voice.voice_call(wa, "bruno", "x", confirm=True, env=CALLS, deps=d)
+    assert out["ended_by"] == "interrupted"
+    saved = json.loads(open(out["record_path"]).read())
+    assert saved["signal"] == signame
+    assert fake.clicked[-1] == "Encerrar ligação" and not fake.in_call
+    assert audio.default == {"input": 10, "output": 11}
+    assert signal.getsignal(sig) == before  # handler put back
+    assert voice._ACTIVE_CALL == {}
+
+
+def test_abort_active_call_hangs_up_and_restores(data_dir, tmp_path):
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES)
+    fake.in_call = True
+    audio = FakeCoreAudio()
+    route = voice.SystemAudioRoute(audio, tmp_path / "route.json")
+    route.switch(voice.DEV_OUT, voice.DEV_IN)
+    voice._ACTIVE_CALL.update(ui=make_ui(fake, FakeClock()), env=CALLS, route=route, call={"started": True})
+    try:
+        out = voice.abort_active_call(make_route=None)
+    finally:
+        voice._ACTIVE_CALL.clear()
+    assert out["hangup"]["done"] is True and not fake.in_call
+    assert out["audio_restored"]["input"]["restored"] is True and audio.default == {"input": 10, "output": 11}
+
+
+def test_abort_without_a_call_recovers_the_state_file(tmp_path):
+    audio = FakeCoreAudio()
+    voice.SystemAudioRoute(audio, tmp_path / "route.json").switch(voice.DEV_OUT, voice.DEV_IN)
+    out = voice.abort_active_call(make_route=lambda: voice.SystemAudioRoute(audio, tmp_path / "route.json"))
+    assert "hangup" not in out and audio.default == {"input": 10, "output": 11}
