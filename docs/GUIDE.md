@@ -352,7 +352,9 @@ Flow:
 
 The Mac becomes one more device under *Linked devices*, named `wa-mac`. GoWA, a WhatsApp Web client written in Go, makes the link. It is built from the public fork [jxnxts/go-whatsapp-web-multidevice](https://github.com/jxnxts/go-whatsapp-web-multidevice) (branch `wa-companion`).
 
-**Status.** Pairing, status, chat lists (create, add, remove, delete) and these chat actions were tested on a real account: archive, unarchive, pin, mute, unmute and mark unread. Unpin through the companion was accepted by GoWA, but WhatsApp Desktop kept the chat pinned, so it is not confirmed yet. Sending and the inbox only went through simulated tests. Treat them as experimental.
+**Status.** Pairing, status, the inbox, chat lists (create, add, remove, delete) and these chat actions were tested on a real account: archive, unarchive, pin, unpin, mute, unmute and mark unread. Text sending only went through simulated tests. Treat it as experimental.
+
+**Unpin needs a current GoWA.** The phone keeps the pin, archive and mute of a one-to-one chat under the chat's `@lid`. GoWA builds from before [jxnxts/go-whatsapp-web-multidevice#1](https://github.com/jxnxts/go-whatsapp-web-multidevice/pull/1) wrote these changes under the phone number. The phone applied that copy, but the pin under the `@lid` stayed, so an unpin answered OK and the chat stayed pinned. If unpin does nothing, rebuild GoWA with `scripts/build-gowa.sh` and restart it with `wa companion service start`.
 
 ### Risks
 
@@ -517,7 +519,6 @@ Allow only what you use: `WA_ALLOW_SEND=1`, `WA_ALLOW_ACTIONS=1` and/or `WA_ALLO
 - Calling, hanging up, muting and the voice agent have not been tested on a real account yet.
 - The English menu titles come from the localization files (`en.lproj` in WhatsApp.app and in its SharedModules framework) and have not been tested on a real account. Other UI languages are not supported for desktop actions yet.
 - WhatsApp Desktop for Mac does not show chat lists. They only exist through the companion. The "unavailable" presence has **not** been tested on a real account yet. Through the app UI, creating or moving lists does not exist (there is no menu for it).
-- Unpin through the companion is not confirmed. GoWA accepted it, but WhatsApp Desktop kept the chat pinned in the real test.
 - Groups accept sending through the app or the companion (by jid). Chat actions on a group only work through the companion.
 - Through the app UI, WhatsApp comes to the front for a moment for every send or action.
 - The companion inbox `--unread` is approximate (see section 5).
@@ -537,10 +538,10 @@ Allow only what you use: `WA_ALLOW_SEND=1`, `WA_ALLOW_ACTIONS=1` and/or `WA_ALLO
 | Calling, hanging up, muting and the voice agent | simulated tests only |
 | English WhatsApp UI | simulated tests only, titles taken from the localization files |
 | Companion pairing and status | tested on a real account |
-| Chat actions through the companion (archive, unarchive, pin, mute, unmute, mark unread) | tested on a real account |
-| Unpin through the companion | not confirmed (Desktop kept the chat pinned) |
+| Chat actions through the companion (archive, unarchive, pin, unpin, mute, unmute, mark unread) | tested on a real account (unpin needs a current GoWA, see section 5) |
 | Chat lists through the companion (create, add a chat, remove it, delete) | tested on a real account |
-| Companion text sending and inbox | experimental, simulated tests only |
+| Companion inbox | tested on a real account |
+| Companion text sending | experimental, simulated tests only |
 | Media: image OCR, PDF text, voice note transcripts, video frames and transcript (`wa media`) | tested on a real account |
 | Image content through MCP (`wa_get_media` returns a text block and an image/jpeg block) | tested on a real account |
 | Sending an image with a caption, a PDF, a voice note and a video through the companion | tested on a real account |
