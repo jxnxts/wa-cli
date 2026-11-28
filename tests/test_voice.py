@@ -222,7 +222,7 @@ def test_check_blackhole():
     assert voice.check_blackhole(DEVICES) == {"input": 2, "output": 3}
     with pytest.raises(MissingDependency) as exc:
         voice.check_blackhole(DEVICES[:3])
-    assert "brew install --cask blackhole-2ch blackhole-16ch" in exc.value.message
+    assert "scripts/build-wa-cables.sh" in exc.value.message
     assert exc.value.details["missing"] == ["BlackHole 16ch"]
 
 
@@ -385,9 +385,14 @@ def test_cli_and_mcp_voice(data_dir, tmp_path, capsys, monkeypatch):
 
 # ------------------------------------------------------------ macOS default devices
 
-SYSTEM_MIC = "Usar a configuração do sistema (Microfone (MacBook Pro))"
-SYSTEM_OUT = "Usar a configuração do sistema (Alto-falantes (MacBook Pro))"
-HIDDEN_MIC = [SYSTEM_MIC, "Microfone (MacBook Pro)"]  # what the real app listed (BlackHole is `virt`)
+# What the real app showed with the macOS defaults on BlackHole: it skips `virt` devices
+# and its "system setting" resolves to a device it lists.
+IGNORED_MIC = ["Usar a configuração do sistema (Microfone (MacBook Pro))", "Microfone (MacBook Pro)"]
+IGNORED_OUT = ["Usar a configuração do sistema (Alto-falantes (MacBook Pro))", "Alto-falantes (MacBook Pro)"]
+# If WhatsApp followed the macOS default, the system item would name the cable.
+SYSTEM_MIC = "Usar a configuração do sistema (BlackHole 16ch)"
+SYSTEM_OUT = "Usar a configuração do sistema (BlackHole 2ch)"
+HIDDEN_MIC = [SYSTEM_MIC, "Microfone (MacBook Pro)"]
 HIDDEN_OUT = [SYSTEM_OUT, "Alto-falantes (MacBook Pro)"]
 
 
@@ -554,3 +559,168 @@ def test_coreaudio_reads_defaults_without_changing_them():
     for kind in ("input", "output"):
         cur = ca.get_default(kind)
         assert cur in ids or not devs
+
+
+def test_voice_call_hangs_up_when_whatsapp_ignores_the_cables(wa, data_dir, tmp_path):
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES, devices_mic=IGNORED_MIC, devices_out=IGNORED_OUT)
+    audio = FakeCoreAudio()
+    ws = FakeWS(HAPPY)
+    out = voice.voice_call(wa, "bruno", "x", confirm=True, env=CALLS,
+                           deps=deps_for(tmp_path, ws, ui=make_ui(fake, FakeClock()), audio=audio))
+    assert out["error"]["error"] == "action_failed"
+    assert out["error"]["reason"] == "whatsapp_ignores_virtual_devices"
+    assert "Microfone (MacBook Pro)" in out["error"]["message"]
+    assert ws.sent == []  # the Realtime session never started
+    assert fake.clicked[-1] == "Encerrar ligação" and not fake.in_call
+    assert audio.default == {"input": 10, "output": 11}
+
+
+def test_route_check_can_be_skipped(wa, data_dir, tmp_path):
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES, devices_mic=IGNORED_MIC, devices_out=IGNORED_OUT)
+    out = voice.voice_call(wa, "bruno", "x", confirm=True, env={**CALLS, "WA_VOICE_SKIP_ROUTE_CHECK": "1"},
+                           deps=deps_for(tmp_path, FakeWS(HAPPY), ui=make_ui(fake, FakeClock())))
+    assert out["ended_by"] == "agent" and "error" not in out
+
+
+def test_check_call_route():
+    voice.check_call_route({"microphone": "BlackHole 16ch", "speaker": SYSTEM_OUT}, "BlackHole 2ch", "BlackHole 16ch")
+    with pytest.raises(voice.ActionFailed) as exc:
+        voice.check_call_route({"microphone": IGNORED_MIC[0], "speaker": "BlackHole 2ch"}, "BlackHole 2ch", "BlackHole 16ch")
+    assert list(exc.value.details["devices"]) == ["microphone", "speaker"] and "speaker =" not in exc.value.message
+
+
+def test_cable_names_from_env(wa, data_dir, tmp_path):
+    assert voice.cable_names({}) == ("BlackHole 2ch", "BlackHole 16ch")
+    env = {"WA_VOICE_CABLE_IN": "WA Listen", "WA_VOICE_CABLE_OUT": "WA Speak"}
+    assert voice.cable_names(env) == ("WA Listen", "WA Speak")
+    plan = voice.voice_call(wa, "bruno", "x", env=env, deps=deps_for(tmp_path, FakeWS([])))
+    assert any("Microphone = WA Speak, Speaker = WA Listen" in step for step in plan["plan"])
+
+
+def test_session_ends_when_the_call_drops(monkeypatch):
+    monkeypatch.setattr(voice, "CALL_POLL_SECONDS", 0.01)
+    ws = FakeWS([ev("session.updated")], hang=True)
+    checks = []
+
+    def alive():
+        checks.append(1)
+        return len(checks) < 3  # up, up, then gone
+
+    async def connect(url, key):
+        return ws
+
+    res = asyncio.run(VoiceSession("x", 3, "m", SECRET, FakeBridge(), connect=connect, clock=StepClock(),
+                                   call_alive=alive).run())
+    assert res["ended_by"] == "call_ended" and len(checks) == 4  # two misses in a row
+
+
+def test_session_call_check_errors_do_not_end_the_call(monkeypatch):
+    monkeypatch.setattr(voice, "CALL_POLL_SECONDS", 0.01)
+    ws = FakeWS([ev("session.updated")] * 3 + [ev("response.function_call_arguments.done", name="end_call",
+                                                  call_id="c", arguments="{}")])
+
+    def boom():
+        raise OSError("osascript")
+
+    async def connect(url, key):
+        await asyncio.sleep(0.05)
+        return ws
+
+    res = asyncio.run(VoiceSession("x", 3, "m", SECRET, FakeBridge(), connect=connect, clock=StepClock(),
+                                   call_alive=boom).run())
+    assert res["ended_by"] == "agent"
+
+
+def test_session_diagnostics():
+    import numpy as np
+
+    loud = (np.sin(np.arange(24000) / 5) * 8000).astype("<i2").tobytes()
+
+    class LevelBridge(FakeBridge):
+        def start(self, on_input):
+            on_input(loud)
+            on_input(b"\x00\x00" * 480)
+
+        def describe(self):
+            return {"input_rate": 48000, "input_channels": 2}
+
+    events = [
+        ev("session.updated", session={"audio": {"input": {"turn_detection": {"type": "server_vad"},
+                                                          "transcription": {"model": "gpt-4o-mini-transcribe"}}}}),
+        ev("input_audio_buffer.speech_started"),
+        ev("input_audio_buffer.speech_stopped"),
+        ev("conversation.item.input_audio_transcription.failed", error={"message": "audio unreadable"}),
+    ]
+    ws = FakeWS(events)
+
+    async def connect(url, key):
+        return ws
+
+    res = asyncio.run(VoiceSession("x", 1, "m", SECRET, LevelBridge(), connect=connect, clock=StepClock()).run())
+    d = res["diagnostics"]
+    assert -16 < d["input_rms_dbfs"][0] < -10 and d["input_peak_dbfs"][0] > -13
+    assert d["seconds_above_minus50_dbfs"] == 1 and d["input_seconds"] == 1.0
+    assert [v["event"] for v in d["vad"]] == ["speech_started", "speech_stopped"]
+    assert d["events"]["input_audio_buffer.speech_started"] == 1
+    assert d["session"]["turn_detection"] == {"type": "server_vad"}
+    assert d["audio"] == {"input_rate": 48000, "input_channels": 2}
+    assert res["errors"] == ["input transcription: audio unreadable"]
+
+
+def test_input_meter_marks_seconds_without_audio():
+    m = voice.InputMeter()
+    m.add(0.2, b"\x00\x00" * 10)
+    m.add(2.5, (b"\x00\x40") * 10)
+    out = m.summary()
+    assert out["input_rms_dbfs"] == [voice.SILENCE_DBFS, None, -6.0]
+    assert voice.InputMeter().summary()["input_rms_dbfs"] == []
+
+
+def test_to_mono_int16_stereo_is_averaged():
+    import numpy as np
+
+    frames = np.array([[1000, 3000], [-2000, -2000]], dtype=np.int16)
+    assert np.frombuffer(voice.to_mono_pcm16(frames, 2), dtype="<i2").tolist() == [2000, -2000]
+
+
+def test_voice_call_result_summarizes_input_audio(wa, data_dir, tmp_path):
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES)
+    out = voice.voice_call(wa, "bruno", "x", confirm=True, env=CALLS,
+                           deps=deps_for(tmp_path, FakeWS(HAPPY), ui=make_ui(fake, FakeClock())))
+    assert out["input_audio"]["speech_started"] == 1 and out["input_audio"]["seconds"] == 0.0
+    saved = json.loads(open(out["record_path"]).read())
+    assert "input_rms_dbfs" in saved["diagnostics"]
+
+
+WA_DEVICES = DEVICES + [
+    {"index": 5, "name": "WA-Listen 2ch", "max_input_channels": 2, "max_output_channels": 2},
+    {"index": 6, "name": "WA-Speak 2ch", "max_input_channels": 2, "max_output_channels": 2},
+]
+
+
+def test_wa_cables_are_preferred_and_picked_in_the_menu(wa, data_dir, tmp_path):
+    assert voice.cable_names({}, WA_DEVICES) == ("WA-Listen", "WA-Speak")
+    assert voice.cable_names({"WA_VOICE_CABLE_IN": "BlackHole 2ch", "WA_VOICE_CABLE_OUT": "BlackHole 16ch"},
+                             WA_DEVICES) == ("BlackHole 2ch", "BlackHole 16ch")
+    fake = FakeWhatsApp(data_dir / "ChatStorage.sqlite", PHONES,
+                        devices_mic=IGNORED_MIC + ["WA-Speak 2ch"], devices_out=IGNORED_OUT + ["WA-Listen 2ch"])
+    audio = FakeCoreAudio()
+    bridges = []
+    out = voice.voice_call(wa, "bruno", "x", confirm=True, env=CALLS,
+                           deps=deps_for(tmp_path, FakeWS(HAPPY), ui=make_ui(fake, FakeClock()), devices=WA_DEVICES,
+                                         audio=audio, bridges=bridges))
+    assert out["ended_by"] == "agent"
+    assert out["devices"] == {"microphone": "WA-Speak 2ch", "speaker": "WA-Listen 2ch"}
+    assert bridges[0].kw["input_device"] == 5 and bridges[0].kw["output_device"] == 6
+    assert audio.history == [] and "system_audio" not in out  # macOS defaults untouched
+    plan = voice.voice_call(wa, "bruno", "x", env=CALLS, deps=deps_for(tmp_path, FakeWS([]), devices=WA_DEVICES))
+    assert not any("macOS default" in step for step in plan["plan"])
+
+
+def test_cables_script_is_valid_bash():
+    import pathlib
+
+    script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "build-wa-cables.sh"
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    text = script.read_text()
+    assert "kAudioDeviceTransportTypePCI" in text and "WA-Listen" in text and "WA-Speak" in text

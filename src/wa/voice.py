@@ -1,16 +1,15 @@
 """Voice agent: an audio bridge between a WhatsApp call and the OpenAI Realtime API.
 
-Audio (two BlackHole virtual cables):
-- WhatsApp > Speaker    = BlackHole 2ch  -> the agent listens here (input);
-- WhatsApp > Microphone = BlackHole 16ch -> the agent speaks here (output).
+Audio (two loopback cables, built by scripts/build-wa-cables.sh):
+- WhatsApp > Speaker    = WA-Listen 2ch -> the agent listens here (input);
+- WhatsApp > Microphone = WA-Speak 2ch  -> the agent speaks here (output).
 
-WhatsApp Desktop leaves virtual devices out of Call > Microphone and Call > Speaker
-(it skips devices whose CoreAudio transport type is `virt`, which BlackHole reports).
-So, during the call, the macOS default input becomes BlackHole 16ch and the default
-output BlackHole 2ch, and WhatsApp's "Use system setting" item carries them into the
-call. The previous defaults come back at the end, also on errors and Ctrl-C; if the
-process dies before that, the next `wa voice-call` puts them back first. When the
-device does show up in the menu, it is picked there directly.
+They are BlackHole built with the PCI transport type, because WhatsApp Desktop skips
+CoreAudio devices whose transport type is `virt` (BlackHole itself) or `grup`
+(aggregate), and its "Use system setting" only follows a default it lists. With plain
+BlackHole the agent still switches the macOS defaults for the call, checks the menu
+label and hangs up at once when WhatsApp is not using the cables. The session records
+the input level per second, the voice-detection events and stops when the call drops.
 
 The agent introduces itself as the assistant of whoever uses `wa` (name in
 WA_OWNER_NAME; without it, as "a virtual assistant"), follows the goal, has the
@@ -38,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
-from .db import ActionRefused, InvalidArgument, MissingDependency, WAError
+from .db import ActionFailed, ActionRefused, InvalidArgument, MissingDependency, WAError
 
 KEYCHAIN_SERVICE = "wa-mac-openai"
 DEFAULT_MODEL = "gpt-realtime"
@@ -49,11 +48,18 @@ API_RATE = 24_000  # PCM16 mono 24 kHz
 DEV_IN = "BlackHole 2ch"  # WhatsApp output -> agent
 DEV_OUT = "BlackHole 16ch"  # agent -> WhatsApp microphone
 BREW_CMD = "brew install --cask blackhole-2ch blackhole-16ch"
+# Cables built by scripts/build-wa-cables.sh (BlackHole with the PCI transport type),
+# which WhatsApp lists in its Call menu. Preferred over BlackHole when installed.
+WA_CABLE_IN = "WA-Listen"
+WA_CABLE_OUT = "WA-Speak"
+CABLES_SCRIPT = "scripts/build-wa-cables.sh"
 MAX_MINUTES_LIMIT = 30
 WRAP_UP_SECONDS = 20  # before the end, ask the agent to say goodbye
 HARD_STOP_GRACE = 15
 DRAIN_TIMEOUT = 6.0
 MAX_GOAL_CHARS = 1000
+CALL_POLL_SECONDS = 3.0  # how often the session checks that the WhatsApp call is still up
+SILENCE_DBFS = -100.0  # level reported for digital silence
 
 
 def owner_name(env: Mapping[str, str] | None = None) -> str | None:
@@ -68,6 +74,20 @@ def voice_language(env: Mapping[str, str] | None = None) -> str | None:
     env = os.environ if env is None else env
     lang = (env.get("WA_VOICE_LANGUAGE") or "").strip()
     return lang or None
+
+
+def cable_names(env: Mapping[str, str] | None = None, devices: list[dict] | None = None) -> tuple[str, str]:
+    """(cable WhatsApp plays into, cable the agent speaks into). WA_VOICE_CABLE_IN and
+    WA_VOICE_CABLE_OUT win; then the WA-Listen/WA-Speak cables when installed; then BlackHole."""
+    env = os.environ if env is None else env
+    forced_in = (env.get("WA_VOICE_CABLE_IN") or "").strip()
+    forced_out = (env.get("WA_VOICE_CABLE_OUT") or "").strip()
+    if forced_in or forced_out:
+        return forced_in or DEV_IN, forced_out or DEV_OUT
+    if devices and find_device(devices, WA_CABLE_IN, "input") is not None \
+            and find_device(devices, WA_CABLE_OUT, "output") is not None:
+        return WA_CABLE_IN, WA_CABLE_OUT
+    return DEV_IN, DEV_OUT
 
 
 def calls_dir() -> Path:
@@ -149,16 +169,16 @@ def find_device(devices: list[dict], fragment: str, kind: str) -> int | None:
     return None
 
 
-def check_blackhole(devices: list[dict]) -> dict:
-    have_in = find_device(devices, DEV_IN, "input")
-    have_out = find_device(devices, DEV_OUT, "output")
-    missing = [n for n, v in ((DEV_IN, have_in), (DEV_OUT, have_out)) if v is None]
+def check_blackhole(devices: list[dict], dev_in: str = DEV_IN, dev_out: str = DEV_OUT) -> dict:
+    have_in = find_device(devices, dev_in, "input")
+    have_out = find_device(devices, dev_out, "output")
+    missing = [n for n, v in ((dev_in, have_in), (dev_out, have_out)) if v is None]
     if missing:
         raise MissingDependency(
-            f"Virtual audio cables missing: {', '.join(missing)}. Install them with: {BREW_CMD} "
-            "(then restart the Mac or the audio service: sudo killall coreaudiod).",
+            f"Audio cables missing: {', '.join(missing)}. Build and install cables WhatsApp accepts with "
+            f"{CABLES_SCRIPT} (needs Xcode, then sudo once to install them).",
             missing=missing,
-            install=BREW_CMD,
+            install=CABLES_SCRIPT,
         )
     return {"input": have_in, "output": have_out}
 
@@ -278,13 +298,69 @@ def to_mono_pcm16(frames, channels: int) -> bytes:
     import numpy as np
 
     a = np.asarray(frames)
+    integer = np.issubdtype(a.dtype, np.integer)
     if a.ndim == 2 and a.shape[1] > 1:
-        a = a.mean(axis=1)
+        a = a.astype(np.float64).mean(axis=1)
     elif a.ndim == 2:
         a = a[:, 0]
-    if a.dtype != np.int16:
-        a = np.clip(a * 32767.0, -32768, 32767).astype("<i2")
-    return a.astype("<i2").tobytes()
+    if not integer:
+        a = a * 32767.0
+    return np.clip(np.round(a), -32768, 32767).astype("<i2").tobytes()
+
+
+def pcm16_stats(pcm: bytes) -> tuple[float, float, int]:
+    """(sum of squares, peak, samples) of PCM16 mono."""
+    import numpy as np
+
+    x = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+    if not len(x):
+        return 0.0, 0.0, 0
+    return float(np.dot(x, x)), float(np.abs(x).max()), len(x)
+
+
+def _dbfs(value: float) -> float:
+    import math
+
+    return round(20 * math.log10(value / 32768.0), 1) if value > 0 else SILENCE_DBFS
+
+
+class InputMeter:
+    """Level of the audio the agent receives, per second of the session (thread-safe)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.buckets: dict[int, list[float]] = {}  # second -> [sum of squares, samples, peak]
+
+    def add(self, t: float, pcm: bytes) -> None:
+        sq, peak, n = pcm16_stats(pcm)
+        if not n:
+            return
+        sec = max(0, int(t))
+        with self.lock:
+            b = self.buckets.setdefault(sec, [0.0, 0, 0.0])
+            b[0] += sq
+            b[1] += n
+            b[2] = max(b[2], peak)
+
+    def summary(self) -> dict:
+        with self.lock:
+            buckets = {k: list(v) for k, v in self.buckets.items()}
+        if not buckets:
+            return {"input_rms_dbfs": [], "input_peak_dbfs": [], "input_seconds": 0.0}
+        last = max(buckets)
+        rms, peak = [], []
+        for sec in range(last + 1):
+            b = buckets.get(sec)
+            if b is None:  # no audio arrived in this second
+                rms.append(None)
+                peak.append(None)
+            else:
+                rms.append(_dbfs((b[0] / b[1]) ** 0.5))
+                peak.append(_dbfs(b[2]))
+        total = sum(b[1] for b in buckets.values())
+        loud = [r for r in rms if r is not None and r > -50]
+        return {"input_rms_dbfs": rms, "input_peak_dbfs": peak, "input_seconds": round(total / API_RATE, 1),
+                "seconds_above_minus50_dbfs": len(loud)}
 
 
 # ------------------------------------------------------------ instructions
@@ -434,8 +510,11 @@ class SoundDeviceBridge(AudioBridge):
     def start(self, on_input):
         sd = self.sd
         in_rate = self._rate(self.input_device, "input")
-        in_ch = 1
+        max_in = int(sd.query_devices(self.input_device, "input").get("max_input_channels", 1) or 1)
+        in_ch = max(1, min(2, max_in))  # both sides of a stereo cable, mixed to mono
         self.out_rate = self._rate(self.output_device, "output")
+        self.info = {"input_device": self.input_device, "input_rate": in_rate, "input_channels": in_ch,
+                     "output_device": self.output_device, "output_rate": self.out_rate}
 
         def in_cb(indata, frames, t, status):
             pcm = to_mono_pcm16(indata, in_ch)
@@ -462,6 +541,9 @@ class SoundDeviceBridge(AudioBridge):
                                                 blocksize=int(mon_rate * self.blocksize_ms / 1000), callback=mon_cb))
         for s in self.streams:
             s.start()
+
+    def describe(self) -> dict:
+        return dict(getattr(self, "info", {}))
 
     def play(self, pcm24k):
         self.out_ring.push(resample_pcm16(pcm24k, API_RATE, self.out_rate))
@@ -516,10 +598,14 @@ class VoiceSession:
     owner: str | None = None
     language: str | None = None
     voice: str = DEFAULT_VOICE
+    call_alive: Callable[[], bool] | None = None  # False when the WhatsApp call is over
     transcript: list[dict] = field(default_factory=list)
     outcome: dict = field(default_factory=dict)
     ended_by: str | None = None
     errors: list[str] = field(default_factory=list)
+    events: dict[str, int] = field(default_factory=dict)
+    vad: list[dict] = field(default_factory=list)
+    session_config: dict = field(default_factory=dict)
 
     async def run(self) -> dict:
         started = self.clock()
@@ -528,6 +614,7 @@ class VoiceSession:
         loop = asyncio.get_running_loop()
         stop = asyncio.Event()
         wrap_sent = False
+        meter = InputMeter()
 
         async def send(obj):
             await ws.send(json.dumps(obj))
@@ -535,6 +622,7 @@ class VoiceSession:
         def on_input(pcm: bytes):
             if stop.is_set() or not pcm:
                 return
+            meter.add(self.clock() - started, pcm)
             msg = json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()})
             loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_safe_send(ws, msg)))
 
@@ -547,10 +635,22 @@ class VoiceSession:
             async for raw in ws:
                 ev = json.loads(raw)
                 t = ev.get("type", "")
+                self.events[t] = self.events.get(t, 0) + 1
                 if t in AUDIO_DELTA:
                     self.audio.play(base64.b64decode(ev.get("delta", "")))
                 elif t == "input_audio_buffer.speech_started":
                     self.audio.clear()  # the person interrupted
+                    self.vad.append({"t": round(self.clock() - started, 1), "event": "speech_started"})
+                elif t == "input_audio_buffer.speech_stopped":
+                    self.vad.append({"t": round(self.clock() - started, 1), "event": "speech_stopped"})
+                elif t in ("session.created", "session.updated"):
+                    audio_in = ((ev.get("session") or {}).get("audio") or {}).get("input") or {}
+                    self.session_config = {"event": t, "turn_detection": audio_in.get("turn_detection"),
+                                           "transcription": audio_in.get("transcription"),
+                                           "format": audio_in.get("format")}
+                elif t == "conversation.item.input_audio_transcription.failed":
+                    err = (ev.get("error") or {}).get("message", "transcription failed")
+                    self.errors.append(f"input transcription: {str(err)[:280]}")
                 elif t in AGENT_TRANSCRIPT_DONE:
                     self._add("assistant", ev.get("transcript", ""), started)
                 elif t in USER_TRANSCRIPT_DONE:
@@ -591,7 +691,27 @@ class VoiceSession:
                 except asyncio.TimeoutError:
                     pass
 
+        async def watch_call():
+            misses = 0
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=CALL_POLL_SECONDS)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    alive = await asyncio.to_thread(self.call_alive)
+                except Exception:  # osascript hiccup: do not end the call over it
+                    alive = True
+                misses = 0 if alive else misses + 1
+                if misses >= 2:
+                    self.ended_by = self.ended_by or "call_ended"
+                    stop.set()
+                    return
+
         tasks = [asyncio.ensure_future(reader()), asyncio.ensure_future(timer())]
+        if self.call_alive is not None:
+            tasks.append(asyncio.ensure_future(watch_call()))
         try:
             await stop.wait()
             # let the goodbye finish playing
@@ -614,7 +734,21 @@ class VoiceSession:
             "outcome": self.outcome,
             "transcript": self.transcript,
             "errors": self.errors,
+            "diagnostics": {
+                **meter.summary(),
+                "audio": self._describe_audio(),
+                "vad": self.vad,
+                "events": self.events,
+                "session": self.session_config,
+            },
         }
+
+    def _describe_audio(self) -> dict:
+        describe = getattr(self.audio, "describe", None)
+        try:
+            return describe() if callable(describe) else {}
+        except Exception:
+            return {}
 
     def _add(self, role: str, text: str, started: float):
         text = (text or "").strip()
@@ -689,6 +823,14 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
     deps = deps or VoiceDeps()
     goal, max_minutes = _validate(goal, max_minutes)
     rec, _ = actions._recipient(wa, to)
+    try:
+        devices = deps.devices()
+    except Exception:  # sounddevice missing: check_blackhole below explains it when calling
+        devices = []
+    dev_in, dev_out = cable_names(env, devices)
+    # BlackHole is `virt`, which WhatsApp hides: route it through the macOS defaults.
+    # Cables WhatsApp lists (WA-Listen/WA-Speak) are picked in the menu directly.
+    use_route = deps.make_route is not None and (dev_in, dev_out) == (DEV_IN, DEV_OUT)
     plan = {
         "mode": "plan",
         "to": rec,
@@ -697,9 +839,10 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
         "monitor": monitor,
         "plan": [
             f"call {rec['phone']} (menu Chat > Voice call)",
-            f"macOS default input = {DEV_OUT}, default output = {DEV_IN} (restored at the end)",
-            f"Call menu: Microphone = {DEV_OUT}, Speaker = {DEV_IN} "
+            *([f"macOS default input = {dev_out}, default output = {dev_in} (restored at the end)"] if use_route else []),
+            f"Call menu: Microphone = {dev_out}, Speaker = {dev_in} "
             "(or \"Use system setting\" when WhatsApp hides the virtual device)",
+            "hang up at once if WhatsApp is not using the cables",
             "audio bridge with the OpenAI Realtime API",
             "hang up through Call > End Call",
             f"save the transcript to {calls_dir()}",
@@ -712,15 +855,16 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
     if not actions.calls_allowed(env):
         raise ActionRefused("Call refused: set WA_ALLOW_CALLS=1 in the process environment.", plan=plan)
 
-    devices = deps.devices()
-    idx = check_blackhole(devices)
+    if not devices:
+        devices = deps.devices()
+    idx = check_blackhole(devices, dev_in, dev_out)
     key = deps.key(env)
     if not key:
         raise missing_key_error()
     model = choose_model(env, key, deps.list_models)
 
     ui = deps.ui or actions.WhatsAppUI()
-    route = deps.make_route() if deps.make_route else None
+    route = deps.make_route() if use_route else None
     record: dict = {"kind": "whatsapp_call", "to": rec, "goal": goal, "model": model["model"],
                     "max_minutes": max_minutes, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
     call: dict = {}
@@ -730,18 +874,20 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
             if leftover:
                 record["recovered_audio_route"] = leftover
             # Before the call: WhatsApp opens the default devices when the call starts.
-            record["system_audio"] = route.switch(DEV_OUT, DEV_IN)
+            record["system_audio"] = route.switch(dev_out, dev_in)
         call = actions.start_call(wa, to, "voice", confirm=True, env=env, ui=ui)
         record["call"] = {k: call.get(k) for k in ("started", "verified", "reason")}
         if not call.get("started"):
             record["ended_by"] = "call_not_started"
         else:
             record["devices"] = {
-                "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, DEV_OUT,
+                "microphone": actions.select_call_device(ui, actions.SUBMENU_MICROPHONE, dev_out,
                                                          fallback_system=route is not None),
-                "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, DEV_IN,
+                "speaker": actions.select_call_device(ui, actions.SUBMENU_SPEAKER, dev_in,
                                                       fallback_system=route is not None),
             }
+            if not _truthy(env.get("WA_VOICE_SKIP_ROUTE_CHECK")):
+                check_call_route(record["devices"], dev_in, dev_out)
             monitor_dev = None
             if monitor and record.get("system_audio"):
                 # the default output is now BlackHole 2ch: mirror to the speaker used before
@@ -750,7 +896,8 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
             bridge = deps.make_bridge(input_device=idx["input"], output_device=idx["output"], monitor=monitor,
                                       **({"monitor_device": monitor_dev} if monitor_dev is not None else {}))
             session = VoiceSession(goal, max_minutes, model["model"], key, bridge, connect=deps.connect, clock=deps.clock,
-                                   owner=owner_name(env), language=voice_language(env))
+                                   owner=owner_name(env), language=voice_language(env),
+                                   call_alive=lambda: actions.call_active(ui))
             record.update(asyncio.run(session.run()))
     except WAError as exc:
         record["error"] = exc.to_dict()
@@ -775,6 +922,31 @@ def voice_call(wa, to: str, goal: str, max_minutes: float = 5, monitor: bool = F
     return _finish(record, deps, {"mode": "executed", "called": bool(call.get("started"))})
 
 
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def check_call_route(devices: dict, dev_in: str, dev_out: str) -> None:
+    """The picked menu items must name the cables. WhatsApp Desktop skips CoreAudio
+    devices with the `virt` (BlackHole) and `grup` (aggregate) transport types, and its
+    "Use system setting" then resolves to a device it does list (it shows which one in
+    parentheses). In that case the agent would hear nothing and the other person would
+    hear the Mac's microphone, so stop before the conversation starts."""
+    wrong = {role: title for role, title, cable in (("microphone", devices.get("microphone"), dev_out),
+                                                    ("speaker", devices.get("speaker"), dev_in))
+             if cable.casefold() not in str(title or "").casefold()}
+    if wrong:
+        raise ActionFailed(
+            "WhatsApp is not using the audio cables: "
+            + "; ".join(f"{role} = {title!r}" for role, title in wrong.items())
+            + ". WhatsApp Desktop ignores virtual (BlackHole) and aggregate audio devices, even as the macOS "
+            "default, so the voice agent cannot hear or speak in the call. Build and install cables it "
+            f"accepts with {CABLES_SCRIPT} (needs sudo once); wa then uses them on its own.",
+            reason="whatsapp_ignores_virtual_devices",
+            devices=devices,
+        )
+
+
 def _finish(record: dict, deps: VoiceDeps, out: dict) -> dict:
     path = save_record(record, deps.save_dir)
     out.update(
@@ -790,6 +962,13 @@ def _finish(record: dict, deps: VoiceDeps, out: dict) -> dict:
     for k in ("error", "hangup", "devices", "model", "system_audio", "audio_restored", "recovered_audio_route"):
         if k in record:
             out[k] = record[k]
+    diag = record.get("diagnostics")
+    if diag:
+        out["input_audio"] = {
+            "seconds": diag.get("input_seconds"),
+            "seconds_above_minus50_dbfs": diag.get("seconds_above_minus50_dbfs"),
+            "speech_started": sum(1 for v in diag.get("vad") or [] if v.get("event") == "speech_started"),
+        }
     return out
 
 

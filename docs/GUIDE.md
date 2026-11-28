@@ -315,7 +315,7 @@ WA_ALLOW_CALLS=1 wa voice-call --to "+1…" --goal "Confirm Tuesday's meeting at
 Prerequisites:
 
 - The OpenAI key in the Keychain: `security add-generic-password -a "$USER" -s wa-mac-openai -w` (it prompts for the key without showing it), or the `OPENAI_API_KEY` variable. `wa` reads it with `security find-generic-password -s wa-mac-openai -w` and never stores or logs it.
-- For `voice-call` only, two virtual audio cables: `brew install --cask blackhole-2ch blackhole-16ch`. Then restart the Mac (or `sudo killall coreaudiod`). Without them `wa` stops before calling, with `missing_dependency` and that command.
+- For `voice-call` only, two audio cables that WhatsApp accepts: run `scripts/build-wa-cables.sh` from the checkout (needs Xcode) and then the two `sudo` commands it prints, or run it with `--install`. They are BlackHole built from source with another transport type and their own names, **WA-Listen 2ch** and **WA-Speak 2ch** (see below why plain BlackHole does not work). Without cables `wa` stops before calling, with `missing_dependency`.
 - Model: `WA_REALTIME_MODEL` wins. Without it the default is `gpt-realtime`, checked against `/v1/models` (if the account lacks it, `wa` uses the newest realtime model listed).
 - The name of the person the agent represents: `WA_OWNER_NAME` (optional).
 - The language the agent speaks: `WA_VOICE_LANGUAGE`, for example `pt-BR` (optional).
@@ -324,12 +324,14 @@ Prerequisites:
 
 | Cable | Role |
 |------|-------|
-| BlackHole 2ch | WhatsApp to the agent (`wa` sets it as the call's **Speaker**) |
-| BlackHole 16ch | the agent to WhatsApp (`wa` sets it as the call's **Microphone**) |
+| WA-Listen 2ch | WhatsApp to the agent (`wa` sets it as the call's **Speaker**) |
+| WA-Speak 2ch | the agent to WhatsApp (`wa` sets it as the call's **Microphone**) |
 
-WhatsApp Desktop leaves virtual devices out of Call > Microphone and Call > Speaker: it skips CoreAudio devices whose transport type is `virt`, and BlackHole is one of them. Installing the cables, restarting `coreaudiod` or reopening the app does not change that. So, for the length of the call, `wa` makes BlackHole 16ch the Mac's default input and BlackHole 2ch the default output (through CoreAudio, no `sudo`), and picks "Use system setting" (pt-BR: "Usar a configuração do sistema") in both submenus. If a future WhatsApp lists the cables, `wa` picks them in the menu directly.
+`wa` picks the cables in the Call menu of the ongoing call, not in the Mac settings. The rest of the system keeps its usual microphone and speaker. `WA_VOICE_CABLE_IN` and `WA_VOICE_CABLE_OUT` name other cables.
 
-While the call lasts, other apps also use BlackHole as their default microphone and speaker. When the call ends, `wa` puts the previous devices back, also after an error or Ctrl-C. A device you picked by hand during the call stays. If `wa` is killed before it can restore them, the devices it switched are saved in `~/.local/share/wa-mac/audio-route.json` and the next `wa voice-call` restores them first. You can also set them back in System Settings > Sound.
+**Why not plain BlackHole.** WhatsApp Desktop (a Mac Catalyst app with its own CoreAudio device list) skips every device whose transport type is `virt` (BlackHole, Microsoft Teams Audio and most virtual cables) or `grup` (aggregate devices). Installing BlackHole, restarting `coreaudiod` or reopening the app does not change that. Its "Use system setting" item (pt-BR: "Usar a configuração do sistema") only follows a macOS default it lists. When the default is BlackHole, it falls back to the Mac's own microphone and speakers and shows them in parentheses. The cables from `scripts/build-wa-cables.sh` report the PCI transport type, which WhatsApp lists.
+
+With plain BlackHole (the fallback when the WA cables are missing), `wa` still makes BlackHole 16ch the default input and BlackHole 2ch the default output for the call (no `sudo`), picks "Use system setting", and then checks the label. If WhatsApp is not using the cables, it hangs up right away with `action_failed` and `reason: whatsapp_ignores_virtual_devices` instead of letting the call run with the Mac's microphone open (`WA_VOICE_SKIP_ROUTE_CHECK=1` skips the check). The previous default devices come back at the end, also after an error or Ctrl-C. If `wa` is killed first, they are saved in `~/.local/share/wa-mac/audio-route.json` and the next `wa voice-call` restores them.
 
 How the agent behaves:
 
@@ -342,12 +344,15 @@ How the agent behaves:
 Flow:
 
 1. Checks the cables and the key. Without them, nothing happens.
-2. Makes BlackHole 16ch the Mac's default input and BlackHole 2ch the default output, saving the previous ones.
+2. Only with plain BlackHole: switches the Mac's default devices (see above).
 3. Calls (like `wa call`) and checks "End Call".
-4. In the Call menu, sets Microphone to BlackHole 16ch and Speaker to BlackHole 2ch, or to "Use system setting" when WhatsApp does not list them.
-5. Bridges the audio: BlackHole 2ch to PCM16 24 kHz to the Realtime API (WebSocket), and the reply audio back to BlackHole 16ch (with resampling). The agent speaks when the person answers and says something (server-side voice detection). If the person interrupts, the agent's audio stops.
-6. At the end (the agent called `end_call`, time ran out, the connection dropped or an error happened), it **always** clicks Call > End Call, even after an error, and then restores the Mac's default devices.
-7. Saves `~/.local/share/wa-mac/calls/<date>.json` (outside the repository; change it with `WA_CALLS_DIR`) with the recipient, goal, model, transcript (person and assistant), result, how the call ended, the devices switched (`system_audio`) and whether they came back (`audio_restored`), and returns a summary and the file path.
+4. In the Call menu, sets Microphone to WA-Speak 2ch and Speaker to WA-Listen 2ch, and checks that the picked items name the cables.
+5. Bridges the audio: WA-Listen 2ch (both channels, mixed) to PCM16 24 kHz to the Realtime API (WebSocket), and the reply audio back to WA-Speak 2ch (with resampling). The agent speaks when the person answers and says something (server-side voice detection). If the person interrupts, the agent's audio stops.
+6. Every 3 s it checks that Call > End Call is still enabled. When the call drops (the other person hung up), the session stops with `ended_by: call_ended`.
+7. At the end (the agent called `end_call`, time ran out, the call or the connection dropped, or an error happened), it **always** clicks Call > End Call, even after an error, and then restores the Mac's default devices if it changed them.
+8. Saves `~/.local/share/wa-mac/calls/<date>.json` (outside the repository; change it with `WA_CALLS_DIR`) with the recipient, goal, model, transcript (person and assistant), result, how the call ended, the devices switched (`system_audio`) and whether they came back (`audio_restored`), and `diagnostics`, and returns a summary, `input_audio` and the file path.
+
+`diagnostics` helps when the agent does not hear the other person: `input_rms_dbfs` and `input_peak_dbfs` give the level of the audio the agent received for each second of the session (`-100` is digital silence, `null` means no audio arrived that second), `seconds_above_minus50_dbfs` counts the seconds with sound, `vad` lists when the Realtime API detected speech, `events` counts its events, `session` is the configuration it confirmed (voice detection and input transcription), and `audio` gives the sample rates and channels used. Failed input transcriptions go to `errors`.
 
 `--monitor` mirrors both sides to the speaker that was the default before the call, so you can hear it. Use headphones with `voice-test`, so the agent does not hear itself.
 
