@@ -105,4 +105,4 @@ Related skills: `whatsapp-war-room` for triage and a kanban of open items, `what
 - WhatsApp Desktop for Mac does not show chat lists. They exist only on the phone and in the companion.
 - `unread_only` in the inbox is an approximation.
 - The voice agent introduces itself as the assistant of `WA_OWNER_NAME` (or as a virtual assistant) and never claims to be the user.
-- Unpin through the companion is not confirmed yet. Calls, mute through the desktop, the voice agent, and text sending and the inbox through the companion have only run against simulators. `docs/GUIDE.md` lists what has run on a real account.
+- Calls, mute through the desktop, the voice agent and text sending through the companion have only run against simulators. If an unpin through the companion answers OK but the chat stays pinned, GoWA is older than the fix: rebuild it with `scripts/build-gowa.sh`. `docs/GUIDE.md` lists what has run on a real account.
