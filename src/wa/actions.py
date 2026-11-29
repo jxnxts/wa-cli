@@ -48,6 +48,9 @@ MUTE_1W = ("1 semana", "1 week")
 MUTE_ALWAYS = ("Sempre", "Always")
 SUBMENU_MICROPHONE = ("Microfone", "Microphone")
 SUBMENU_SPEAKER = ("Alto-falante", "Speaker")
+# First item of Call > Microphone/Speaker; it follows the macOS default device and
+# shows its name in parentheses: "Usar a configuração do sistema (Microfone (MacBook Pro))".
+ITEM_SYSTEM_DEVICE = ("Usar a configuração do sistema", "Use system setting", "Use system settings", "System default")
 # The exact title of the item that unmutes a chat was not observed; accept these.
 UNMUTE_TITLES = (
     "Reativar som",
@@ -378,8 +381,13 @@ def hangup(
     return result
 
 
-def select_call_device(ui: WhatsAppUI, submenu: tuple[str, ...] | str, fragment: str) -> str:
-    """Pick a device in the Call > <submenu> menu (e.g. Microphone > BlackHole 16ch)."""
+def select_call_device(ui: WhatsAppUI, submenu: tuple[str, ...] | str, fragment: str,
+                       fallback_system: bool = False) -> str:
+    """Pick a device in the Call > <submenu> menu (e.g. Microphone > BlackHole 16ch).
+
+    WhatsApp hides virtual devices (BlackHole) from these menus. With `fallback_system`,
+    when the device is missing it picks "Use system setting" instead; the caller has
+    already pointed the macOS default device at the cable."""
     titles = (submenu,) if isinstance(submenu, str) else submenu
     bar = ui.find_bar(MENU_CALL)
     if bar is None:
@@ -388,6 +396,9 @@ def select_call_device(ui: WhatsAppUI, submenu: tuple[str, ...] | str, fragment:
     if sub is None:
         raise ActionFailed(f"Submenu {_en(titles)!r} not found in {_en(MENU_CALL)!r}.")
     dev = ui.find_item_containing(sub.path, fragment)
+    if dev is None and fallback_system:
+        prefixes = tuple(norm_title(t) for t in ITEM_SYSTEM_DEVICE)
+        dev = next((m for m in ui.items(sub.path) if norm_title(m.title).startswith(prefixes)), None)
     if dev is None:
         raise ActionFailed(
             f"Device {fragment!r} does not appear in {_en(MENU_CALL)} > {_en(titles)}.",

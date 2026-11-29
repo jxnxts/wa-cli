@@ -408,13 +408,32 @@ def _voice_deps():  # swapped in tests
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
 )
-def wa_voice_call(to: str, goal: str, max_minutes: float = 5, confirm: bool = False) -> dict[str, Any]:
+async def wa_voice_call(to: str, goal: str, max_minutes: float = 5, confirm: bool = False) -> dict[str, Any]:
+    import anyio
+
     from .voice import voice_call
 
-    return _run(lambda wa: voice_call(wa, to, goal, max_minutes, monitor=False, confirm=bool(confirm), deps=_voice_deps()))
+    # In a worker thread: voice_call runs its own event loop (asyncio.run), which cannot
+    # start inside the server's loop, and the call must not block the server.
+    deps = _voice_deps()
+    return await anyio.to_thread.run_sync(
+        lambda: _run(lambda wa: voice_call(wa, to, goal, max_minutes, monitor=False, confirm=bool(confirm), deps=deps))
+    )
+
+
+def _exit_on_signal(signum, frame) -> None:  # pragma: no cover (exits the process)
+    from .voice import abort_active_call
+
+    abort_active_call()
+    os._exit(128 + signum)
 
 
 def main() -> None:
+    import signal
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _exit_on_signal)
     mcp.run("stdio")
 
 
