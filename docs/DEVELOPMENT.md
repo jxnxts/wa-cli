@@ -29,6 +29,7 @@ src/wa/ui.py          WhatsApp menu bar automation (System Events)
 src/wa/actions.py     chat actions, calling and hanging up, menu titles per language
 src/wa/routing.py     picks the path (companion or app UI)
 src/wa/companion.py   GoWA client, pairing, send limits
+src/wa/message_actions.py  reactions and mark as read through the companion
 src/wa/service.py     GoWA LaunchAgent
 src/wa/voice.py       voice agent (Realtime API, BlackHole, transcript)
 src/wa/cli.py         the `wa` CLI
@@ -59,6 +60,8 @@ The schema is not documented and can change in any release.
 - In groups, the author comes from `ZWAMESSAGE.ZGROUPMEMBER → ZWAGROUPMEMBER.ZMEMBERJID`.
 - The flag for Advanced Chat Privacy has not been identified, so those chats are not filtered yet.
 - Media lives in `ZWAMEDIAITEM` (`ZWAMESSAGE.ZMEDIAITEM`). `ZVCARDSTRING` holds the MIME type, `ZFILESIZE` the size, `ZMOVIEDURATION` the seconds of audio and video or the page count of a document. Images and videos keep the caption in `ZTITLE`. Documents keep the file name in `ZAUTHORNAME`, the title in `ZWAMESSAGE.ZTEXT` and the caption in `ZTITLE`. `ZMEDIALOCALPATH` is relative to `Message/` and is set only when the file was downloaded. `ZMEDIAORIGIN = 1` marks audio recorded in the app (a voice note). The WhatsApp message id is `ZWAMESSAGE.ZSTANZAID`, the id GoWA uses in `/message/<id>/download`.
+- Reactions live in `ZWAMESSAGEINFO.ZRECEIPTINFO` (a protobuf, found through `ZMESSAGE`). Field 7 holds them, and each 7.1 is one reaction: 2 is the jid of who reacted (absent for the owner), 3 the emoji (some entries have none, which `wa` reads as a removed reaction) and 4 the time in ms.
+- `ZUNREADCOUNT` is the only unread signal. There is no read flag per message, and a negative value means the chat was marked as unread by hand.
 
 ## Companion build
 

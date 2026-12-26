@@ -50,6 +50,8 @@ The full reference is `docs/GUIDE.md` in the `wa` repository (github.com/jxnxts/
 | Quote a message | add `reply_to="<inbox id>"` | add `--reply-to <inbox id>` |
 | Send to a group | `wa_send_message(to="…@g.us", text="…", confirm=true)` | `WA_ALLOW_SEND=1 wa send --to "…@g.us" --text "…" --confirm` |
 | Send a file | `wa_send_media(to="<jid>", file="report.pdf", caption="…", confirm=true)` | `WA_ALLOW_SEND=1 wa send --to "<jid>" --file report.pdf --caption "…" --confirm` |
+| React to a message | `wa_react(to="<jid>", message=<id>, emoji="👍", confirm=true)` | `WA_ALLOW_SEND=1 wa react --to "<jid>" --message <id> --emoji 👍 --confirm` |
+| Mark a chat as read | `wa_mark_read(to="<jid>", confirm=true)` | `WA_ALLOW_ACTIONS=1 wa mark-read --to "<jid>" --confirm` |
 | Archive, pin, mute, mark as unread | `wa_chat_action(to="<jid>", action="archive", confirm=true)` | `WA_ALLOW_ACTIONS=1 wa chat-action --to "<jid>" --action archive --confirm` |
 | Chat lists | `wa_list_lists()`, then `wa_list_create`, `wa_list_add`, `wa_list_remove`, `wa_list_delete` | `wa lists`, then `wa list-create`, `wa list-add`, `wa list-remove`, `wa list-delete` |
 | Missed calls | `wa_list_calls(missed_only=true)` | `wa calls --missed` |
@@ -69,6 +71,7 @@ Related skills: `whatsapp-war-room` for triage and a kanban of open items, `what
 - There are two kinds of message id:
   - `id` in `wa_read_messages` and `wa_search_messages` is a local number. `wa_get_media` and `wa media --message` take this one.
   - `id` in `wa_companion_inbox` is the WhatsApp message id (such as `3EB0…`). `reply_to` takes this one. To read the file of an inbox message, find the same message with `wa_read_messages(chat="<chat_jid>", media="any", limit=5)` and use its local id.
+  - `wa_react` takes either one in `message`.
 - Dates take ISO (`2026-11-24`, `2026-11-24T10:00`) or relative values (`30m`, `12h`, `7d`, `2w`).
 - Lists of chats and messages default to 20 items and stop at 100. Pass `next_cursor` as `cursor` for the next page. The inbox defaults to 50 and stops at 200.
 
@@ -93,6 +96,7 @@ Related skills: `whatsapp-war-room` for triage and a kanban of open items, `what
 | `send_refused`, `action_refused` | A switch is off. Name the missing `WA_ALLOW_SEND`, `WA_ALLOW_ACTIONS` or `WA_ALLOW_CALLS`, which goes in the `env` of the MCP server or the shell. |
 | `companion_unavailable` | The GoWA service is down or the Mac is not paired. With `via="auto"` the desktop takes over. Otherwise ask the user to run `wa companion status`. |
 | `rate_limited` | The companion cap was reached. Stop and tell the user. Do not switch to `via="desktop"` to get around it. |
+| `message_not_in_companion` | The companion does not have that message, so the reaction would be lost. Nothing was sent. The user can react on the phone. |
 | `ambiguous`, `not_found` | Show the candidates and ask the user. |
 | `path_refused` | The file is outside the outbox folder. |
 | `unsupported` | Files do not go through the desktop. Drop `via="desktop"`. |
@@ -100,9 +104,10 @@ Related skills: `whatsapp-war-room` for triage and a kanban of open items, `what
 
 ## Limits
 
-- `wa` cannot block, delete or clear a chat, and it has no command to mark a chat as read.
+- `wa` cannot block, delete or clear a chat.
+- Reactions and mark as read work only through the companion. The other person is notified of a reaction and sees the read receipts, so do either one only when the user asks.
 - Chats with Advanced Chat Privacy still show up when reading. Treat them with the same care.
 - WhatsApp Desktop for Mac does not show chat lists. They exist only on the phone and in the companion.
 - `unread_only` in the inbox is an approximation.
 - The voice agent introduces itself as the assistant of `WA_OWNER_NAME` (or as a virtual assistant) and never claims to be the user.
-- Calls, mute through the desktop, the voice agent and text sending through the companion have only run against simulators. If an unpin through the companion answers OK but the chat stays pinned, GoWA is older than the fix: rebuild it with `scripts/build-gowa.sh`. `docs/GUIDE.md` lists what has run on a real account.
+- Calls, mute through the desktop, the voice agent, text sending, reactions and mark as read through the companion have only run against simulators. If an unpin through the companion answers OK but the chat stays pinned, GoWA is older than the fix: rebuild it with `scripts/build-gowa.sh`. `docs/GUIDE.md` lists what has run on a real account.

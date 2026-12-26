@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+from datetime import datetime
 from email import policy as email_policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,10 @@ class FakeGowa:
         self.app_info = {"version": "test", "max_file_size": 50_000_000, "max_video_size": 100_000_000,
                          "max_image_size": 20_000_000}
         self.downloads: dict[str, tuple[str, str, bytes]] = {}
+        # Messages in GoWA's own database: (chat jid, stanza id) -> {sender_jid, is_from_me, timestamp}.
+        self.stored: dict[tuple[str, str], dict] = {}
+        self.reactions: list[dict] = []  # what went to WhatsApp, with the key GoWA built
+        self.on_post = None  # called with (path, body) after a reaction or a read
         self.media_root = None  # GoWA's working folder (WA_GOWA_DIR); downloads land in statics/media
         self.download_path_override: str | None = None
         self.pair_after_polls: int | None = None  # pairs after N status checks
@@ -167,6 +172,27 @@ class FakeGowa:
             return self.ok(h, {"message_id": stanza, "status": "Media downloaded successfully", "media_type": "image",
                                "filename": name, "file_path": self.download_path_override or rel,
                                "file_size": len(data)})
+        if path.startswith("/chat/") and path.endswith("/messages") and method == "GET":
+            chat = path.split("/")[2]
+            start, end = (datetime.fromisoformat(call["query"][k]) for k in ("start_time", "end_time"))
+            data = [{"id": mid, "chat_jid": c, "content": "not for wa", **m} for (c, mid), m in self.stored.items()
+                    if c == chat and start <= datetime.fromisoformat(m["timestamp"]) <= end]
+            return self.ok(h, {"data": data, "pagination": {"total": len(data)}})
+        if path.startswith("/message/") and path.endswith("/reaction") and method == "POST":
+            stanza, body = path.split("/")[2], call["body"]
+            m = self.stored.get((body["phone"], stanza))
+            # Like the real GoWA: a message it does not have counts as written by the owner, and it answers 200.
+            self.reactions.append({"id": stanza, "emoji": body["emoji"], "from_me": m is None or m["is_from_me"]})
+            if self.on_post:
+                self.on_post(path, body)
+            self._counter += 1
+            return self.ok(h, {"message_id": f"3EB0REACT{self._counter:04d}", "status": "Reaction sent"})
+        if path.startswith("/message/") and path.endswith("/read") and method == "POST":
+            stanza, chat = path.split("/")[2], call["body"]["phone"]
+            if chat.endswith("@g.us") and (chat, stanza) not in self.stored:
+                return h._send(500, {"code": "INTERNAL_SERVER_ERROR", "message":
+                                     f"message with ID {stanza} not found for current device and chat {chat}"})
+            return self.ok(h, {"message_id": stanza, "status": f"Mark as read success {stanza}"})
         if path == "/send/message" and method == "POST":
             self._counter += 1
             return self.ok(h, {"message_id": f"3EB0FAKE{self._counter:04d}", "status": "Message sent"})
@@ -180,6 +206,8 @@ class FakeGowa:
                 item["jids"] = sorted(jids)
             return self.ok(h, {"chat_jid": jid, **body})
         if path.startswith("/chat/") and method == "POST":
+            if path.endswith("/read") and self.on_post:
+                self.on_post(path, call["body"])
             return self.ok(h, {"chat_jid": path.split("/")[2], **(call["body"] or {})})
         if path == "/label" and method == "POST":
             body = call["body"] or {}
