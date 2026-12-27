@@ -20,6 +20,7 @@ from .send import DEFAULT_METHOD, METHODS, send_message
 from .ui import WhatsAppUI
 from . import media as media_mod
 from . import media_send
+from . import message_actions
 
 CLI_MAX_RESPONSE_CHARS = 2_000_000
 
@@ -138,6 +139,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--action", required=True, choices=list(ACTIONS))
     p.add_argument("--via", choices=comp.VIAS, default="auto",
                    help="auto (default): the companion if it is connected, otherwise the menu bar; companion; desktop")
+    p.add_argument("--confirm", action="store_true")
+    _common_out(p)
+
+    p = sub.add_parser("react", help="react to a message (companion; --confirm and WA_ALLOW_SEND=1: the other person is notified)")
+    p.add_argument("--to", required=True, help="the chat of the message: phone number, jid or name; a group by jid (…@g.us)")
+    p.add_argument("--message", required=True, help="the 'id' of wa messages / wa search, or the WhatsApp message id (3EB0…)")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--emoji", help="exactly one emoji")
+    g.add_argument("--remove", action="store_true", help="take your reaction off the message")
+    p.add_argument("--confirm", action="store_true")
+    _common_out(p)
+
+    p = sub.add_parser("mark-read", help="mark a chat as read (companion; --confirm and WA_ALLOW_ACTIONS=1; sends read receipts)")
+    p.add_argument("--to", required=True, help="phone number, jid or name; a group by jid (…@g.us)")
     p.add_argument("--confirm", action="store_true")
     _common_out(p)
 
@@ -343,6 +358,11 @@ def run(argv: list[str] | None = None) -> int:
                 data = routing.chat_action(wa, args.to, args.action, confirm=args.confirm, via=args.via,
                                            client_factory=_companion_factory, ui=_LazyUI(),
                                            desktop_action=chat_action)
+            elif args.cmd == "react":
+                data = message_actions.react(wa, args.to, args.message, emoji=args.emoji, remove=args.remove,
+                                             confirm=args.confirm, client_factory=_companion_factory)
+            elif args.cmd == "mark-read":
+                data = message_actions.mark_read(wa, args.to, confirm=args.confirm, client_factory=_companion_factory)
             elif args.cmd in ("list-create", "list-add", "list-remove", "list-delete"):
                 op = args.cmd.split("-", 1)[1]
                 data = comp.list_op(op, wa, confirm=args.confirm, client=_companion_factory(),
@@ -369,7 +389,7 @@ def run(argv: list[str] | None = None) -> int:
     _emit(data, pretty)
     if args.cmd == "send" and args.confirm and args.method != "draft" and not data.get("sent"):
         return 1
-    if args.cmd in ("chat-action", "hangup", "list-create", "list-add", "list-remove", "list-delete") and args.confirm and not data.get("done"):
+    if args.cmd in ("chat-action", "react", "mark-read", "hangup", "list-create", "list-add", "list-remove", "list-delete") and args.confirm and not data.get("done"):
         return 1
     if args.cmd == "voice-call" and args.confirm and (not data.get("called") or data.get("error")):
         return 1

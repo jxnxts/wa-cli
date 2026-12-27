@@ -57,8 +57,8 @@ Nothing that changes state happens unless both conditions below hold:
 
 | Variable | Allows |
 |---|---|
-| `WA_ALLOW_SEND=1` | sending a message |
-| `WA_ALLOW_ACTIONS=1` | archive, unarchive, pin, mute, mark as unread, chat lists |
+| `WA_ALLOW_SEND=1` | sending a message, reacting to one |
+| `WA_ALLOW_ACTIONS=1` | archive, unarchive, pin, mute, mark as read or unread, chat lists |
 | `WA_ALLOW_CALLS=1` | calling, hanging up and the voice agent |
 
 Other rules:
@@ -72,7 +72,7 @@ Other rules:
 
 ## 4. Commands
 
-Every command returns JSON (one line). `--pretty` indents it. Errors are JSON too, with exit code 1. The `error` field holds a stable code: `not_found`, `ambiguous`, `invalid_argument`, `full_disk_access_required`, `accessibility_required`, `automation_permission_required`, `screen_locked`, `send_refused`, `send_failed`, `action_refused`, `action_failed`, `database_busy`, `companion_unavailable`, `companion_failed`, `rate_limited`, `missing_dependency`, `media_not_downloaded`, `transcriber_unavailable`, `unsupported`, `path_refused`, `file_too_large` and others.
+Every command returns JSON (one line). `--pretty` indents it. Errors are JSON too, with exit code 1. The `error` field holds a stable code: `not_found`, `ambiguous`, `invalid_argument`, `full_disk_access_required`, `accessibility_required`, `automation_permission_required`, `screen_locked`, `send_refused`, `send_failed`, `action_refused`, `action_failed`, `database_busy`, `companion_unavailable`, `companion_failed`, `rate_limited`, `missing_dependency`, `media_not_downloaded`, `transcriber_unavailable`, `unsupported`, `path_refused`, `file_too_large`, `message_not_in_companion` and others.
 
 ```sh
 wa chats [--limit N] [--unread] [--archived] [--groups|--direct|--kind K] [--query NAME] [--include-hidden]
@@ -84,6 +84,8 @@ wa send --to <phone|jid|name> --file <path> [--caption T] [--as image|video|audi
 wa media --message ID [--no-ocr] [--no-transcribe] [--frames N] [--max-pages N] [--max-chars N] [--page-image] [--no-download]
 wa media-cache [--clear]
 wa chat-action --to <phone|jid|name> --action <action> [--via auto|companion|desktop] [--confirm]
+wa react --to <phone|jid|name> --message ID (--emoji E | --remove) [--confirm]
+wa mark-read --to <phone|jid|name> [--confirm]
 wa list-create|list-add|list-remove|list-delete ... [--confirm]
 wa calls [--limit N] [--missed]
 wa lists
@@ -278,6 +280,32 @@ Limits through the app UI:
 - The title of the item that unmutes a chat was not observed on a real account. `wa` accepts several variants. If the menu has another title, `unmute` fails with `action_failed` and lists the menu items.
 - On some Macs `ZWACHATPROPERTIES` is empty, so a mute can come back with `verified: false` even when it worked.
 
+### React and mark as read (companion only)
+
+```sh
+wa react --to "+1…" --message 48213 --emoji 👍                                 # plan: sends nothing
+WA_ALLOW_SEND=1 wa react --to "+1…" --message 48213 --emoji 👍 --confirm        # reacts
+WA_ALLOW_SEND=1 wa react --to "1203…@g.us" --message 3EB0… --remove --confirm   # takes your reaction off
+WA_ALLOW_ACTIONS=1 wa mark-read --to "+1…" --confirm                           # one chat per call
+```
+
+Both commands work on a chat that exists on this Mac, one-to-one or a group by jid. Channels (`@newsletter`) are refused.
+
+**`wa react`**
+
+- `--message` takes the `id` that `wa messages` shows or the WhatsApp message id. The message must be from the chat in `--to`. `--emoji` takes exactly one emoji.
+- The other person is notified, so a reaction is guarded like a send: `WA_ALLOW_SEND=1`, and it counts against the companion send limits. Removing one counts too.
+- GoWA only knows who wrote a message when the message is in its own database (what arrived after pairing, plus some recent history). Without it, GoWA assumes you wrote the message and still answers OK, and the reaction is lost. So `wa` asks GoWA for a received message first. If it is not there, `wa` answers `message_not_in_companion` and sends nothing. The plan shows this ahead of time in `companion_ready`. Polls, for example, may not be stored.
+
+**`wa mark-read`**
+
+- The plan says how many messages are unread (`unread`) and how many receipts would go out (`receipts_planned`). A chat with nothing unread answers `already: true` without calling GoWA.
+- It sends one read receipt per unread message, for the 50 newest at most, and then marks the whole chat as read on your account. The people who wrote see the receipts, unless the account has read receipts turned off.
+- The database has no read flag per message, so `wa` takes the newest received messages, as many as the unread counter says.
+- In a group, GoWA can only send the receipt of a message it has. `receipts` says how many were `sent`, how many were `not_in_companion` and how many unread messages got no receipt for another reason (`not_sent`). The chat is marked as read in any case.
+
+After it runs, each command checks the Desktop database for up to 5 s: your reaction on the message, or the unread counter at zero. The result is in `verified`. With `verified: false` nothing is repeated. Check the phone before you try again.
+
 ### Chat lists (companion only)
 
 ```sh
@@ -360,7 +388,7 @@ Flow:
 
 The Mac becomes one more device under *Linked devices*, named `wa-mac`. GoWA, a WhatsApp Web client written in Go, makes the link. It is built from the public fork [jxnxts/go-whatsapp-web-multidevice](https://github.com/jxnxts/go-whatsapp-web-multidevice) (branch `wa-companion`).
 
-**Status.** Pairing, status, the inbox, chat lists (create, add, remove, delete) and these chat actions were tested on a real account: archive, unarchive, pin, unpin, mute, unmute and mark unread. Text sending only went through simulated tests. Treat it as experimental.
+**Status.** Pairing, status, the inbox, chat lists (create, add, remove, delete) and these chat actions were tested on a real account: archive, unarchive, pin, unpin, mute, unmute and mark unread. Reactions (adding and removing) and marking a chat as read were tested there too. Text sending only went through simulated tests. Treat it as experimental.
 
 **Unpin needs a current GoWA.** The phone keeps the pin, archive and mute of a one-to-one chat under the chat's `@lid`. GoWA builds from before [jxnxts/go-whatsapp-web-multidevice#1](https://github.com/jxnxts/go-whatsapp-web-multidevice/pull/1) wrote these changes under the phone number. The phone applied that copy, but the pin under the `@lid` stayed, so an unpin answered OK and the chat stayed pinned. If unpin does nothing, rebuild GoWA with `scripts/build-gowa.sh` and restart it with `wa companion service start`.
 
@@ -383,7 +411,7 @@ wa companion service stop           # stops it (it does not come back until the 
 
 `build-gowa.sh` accepts `GOWA_SRC` (the `src/` folder of a local clone of the fork; it uses that code and downloads nothing), `GOWA_REPO` and `GOWA_REF` (default: the public fork, branch `wa-companion`) and `WA_GOWA_DIR` (data folder).
 
-The service (`local.wa-mac.gowa`) listens **only on 127.0.0.1:3787**, requires Basic Auth with a user and password (the password lives in the Keychain, service `wa-mac-gowa`, and never shows up on screen or in logs) and restarts if it crashes. Its settings are fixed. It does not send read receipts, does not auto-reply, does not reject calls and does not download media. It has no webhooks, no Chatwoot and no web dashboard, and it does not go "online" (presence is sent as unavailable, so the phone keeps notifying). Logs are in `~/.local/share/wa-mac/gowa/logs/`. To change the port, set `WA_GOWA_PORT`. launchd starts agents with a bare PATH, so the plist sets one with the folder of the ffmpeg found at install time, Homebrew's folders and the system ones: GoWA needs ffmpeg to send videos and voice notes. After installing ffmpeg, run `wa companion service start` again. When the plist changes it reloads the agent instead of only restarting it: it waits for launchd to drop the old job, retries the bootstrap while launchd still refuses it, loads it again if it vanishes, and answers `started: true` only when the agent is loaded and GoWA answers.
+The service (`local.wa-mac.gowa`) listens **only on 127.0.0.1:3787**, requires Basic Auth with a user and password (the password lives in the Keychain, service `wa-mac-gowa`, and never shows up on screen or in logs) and restarts if it crashes. Its settings are fixed. It does not send read receipts on its own (only `wa mark-read` does), does not auto-reply, does not reject calls and does not download media. It has no webhooks, no Chatwoot and no web dashboard, and it does not go "online" (presence is sent as unavailable, so the phone keeps notifying). Logs are in `~/.local/share/wa-mac/gowa/logs/`. To change the port, set `WA_GOWA_PORT`. launchd starts agents with a bare PATH, so the plist sets one with the folder of the ffmpeg found at install time, Homebrew's folders and the system ones: GoWA needs ffmpeg to send videos and voice notes. After installing ffmpeg, run `wa companion service start` again. When the plist changes it reloads the agent instead of only restarting it: it waits for launchd to drop the old job, retries the bootstrap while launchd still refuses it, loads it again if it vanishes, and answers `started: true` only when the agent is loaded and GoWA answers.
 
 ### Pair (phone in hand)
 
@@ -419,7 +447,7 @@ It shows the **received** messages the companion captured since pairing (plus th
 | `WA_COMPANION_MAX_PER_DAY` | 100 sends per day |
 | `WA_COMPANION_DESKTOP_CHECK_S` | 0 (no check in the Desktop database; up to 10 s when set) |
 
-One recipient per call. A send counts as confirmed when GoWA returns the message id (`confirmation.message_id`). The limit log keeps only times, in `~/.local/share/wa-mac/companion-sends.json`.
+Reactions count as sends. One recipient per call. A send counts as confirmed when GoWA returns the message id (`confirmation.message_id`). The limit log keeps only times, in `~/.local/share/wa-mac/companion-sends.json`.
 
 Calls only go through the Desktop app UI.
 
@@ -437,6 +465,8 @@ Calls only go through the Desktop app UI.
 | `wa_send_message` | sends (text up to 2,000 characters); `via`, `reply_to` | `confirm` + `WA_ALLOW_SEND` |
 | `wa_send_media` | sends a file from the outbox folder through the companion; `kind`, `caption`, `reply_to` | `confirm` + `WA_ALLOW_SEND` |
 | `wa_chat_action` | archive, pin, mute, mark as unread; `via` | `confirm` + `WA_ALLOW_ACTIONS` |
+| `wa_react` | reacts to a message through the companion, or takes the reaction off (`remove`) | `confirm` + `WA_ALLOW_SEND` |
+| `wa_mark_read` | marks a chat as read through the companion; sends read receipts | `confirm` + `WA_ALLOW_ACTIONS` |
 | `wa_companion_status` | is the companion connected? | none |
 | `wa_companion_inbox` | messages received in real time (does not mark them as read) | none |
 | `wa_list_create` / `wa_list_add` / `wa_list_remove` / `wa_list_delete` | lists through the companion, confirmed against its list state | `confirm` + `WA_ALLOW_ACTIONS` |
@@ -515,6 +545,7 @@ Allow only what you use: `WA_ALLOW_SEND=1`, `WA_ALLOW_ACTIONS=1` and/or `WA_ALLO
 | `companion_failed` with 401 | the Keychain password and the service's do not match: `wa companion service start` rewrites the script and restarts it |
 | `rate_limited` | you passed the companion limit; wait or change the variables |
 | `media_not_downloaded` | the file is not on the Mac and the companion could not fetch it: open the chat in WhatsApp on the Mac and let it download |
+| `message_not_in_companion` | GoWA does not have that message, so the reaction would be lost; react on the phone |
 | `transcriber_unavailable` | install mlx-whisper or whisper.cpp, or opt in to OpenAI (see [Media](#media)) |
 | `missing_dependency` (media) | install the `media` extra or ffmpeg; the `install` field has the command |
 | `path_refused` | copy the file into the outbox folder (`WA_MEDIA_OUTBOX`) |
@@ -531,7 +562,8 @@ Allow only what you use: `WA_ALLOW_SEND=1`, `WA_ALLOW_ACTIONS=1` and/or `WA_ALLO
 - Through the app UI, WhatsApp comes to the front for a moment for every send or action.
 - The companion inbox `--unread` is approximate (see section 5).
 - A voice note is told apart from an audio file by its type (`audio/ogg`, opus) or by having been recorded in the app. A forwarded MP3 shows up as `audio`.
-- The companion can only download the files of messages that arrived after pairing.
+- The companion can only download the files of messages that arrived after pairing, and only react to received messages it has.
+- It is not confirmed on a real account that `wa mark-read` clears the counter on the phone, or that WhatsApp accepts the receipts and reactions of a group that identifies its members by `@lid` (GoWA names the author by phone number).
 - The database notes are for WhatsApp 26.46 (see [DEVELOPMENT.md](DEVELOPMENT.md#database-notes-whatsapp-for-mac-2646)). The databases are opened read-only and never copied. Status updates (stories) are left out.
 
 ### What has run on a real account
@@ -550,6 +582,7 @@ Allow only what you use: `WA_ALLOW_SEND=1`, `WA_ALLOW_ACTIONS=1` and/or `WA_ALLO
 | Chat lists through the companion (create, add a chat, remove it, delete) | tested on a real account |
 | Companion inbox | tested on a real account |
 | Companion text sending | experimental, simulated tests only |
+| Reactions (add, remove) and mark as read through the companion | tested on a real account, confirmed in the Desktop database |
 | Media: image OCR, PDF text, voice note transcripts, video frames and transcript (`wa media`) | tested on a real account |
 | Image content through MCP (`wa_get_media` returns a text block and an image/jpeg block) | tested on a real account |
 | Sending an image with a caption, a PDF, a voice note and a video through the companion | tested on a real account |

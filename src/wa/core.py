@@ -179,6 +179,56 @@ def _as_text(value) -> str | None:
     return str(value)
 
 
+def _proto_fields(data: bytes):
+    """(field number, value) of a protobuf message: int for varints, bytes for the rest."""
+    i = 0
+
+    def varint() -> int:
+        nonlocal i
+        shift = out = 0
+        while True:
+            byte = data[i]
+            i += 1
+            out |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return out
+            shift += 7
+
+    while i < len(data):
+        key = varint()
+        wire = key & 7
+        if wire == 0:
+            yield key >> 3, varint()
+            continue
+        if wire not in (1, 2, 5):
+            raise ValueError("unknown wire type")
+        size = varint() if wire == 2 else (8 if wire == 1 else 4)
+        if i + size > len(data):
+            raise ValueError("truncated")
+        yield key >> 3, data[i:i + size]
+        i += size
+
+
+def own_reaction_from_receipt(info: bytes | None) -> dict | None:
+    """The owner's reaction in ZWAMESSAGEINFO.ZRECEIPTINFO (undocumented protobuf): 7.1 is one
+    reaction, with 2 = jid of who reacted (absent for the owner), 3 = emoji, 4 = time in ms."""
+    if not info:
+        return None
+    try:
+        for field, reactions in _proto_fields(bytes(info)):
+            if field != 7 or not isinstance(reactions, bytes):
+                continue
+            for sub, one in _proto_fields(reactions):
+                if sub != 1 or not isinstance(one, bytes):
+                    continue
+                values = dict(_proto_fields(one))
+                if not values.get(2):
+                    return {"emoji": bytes(values.get(3) or b"").decode("utf-8", "replace"), "at": values.get(4)}
+    except (ValueError, IndexError, TypeError):
+        return None
+    return None
+
+
 # ---------------------------------------------------------------- reader
 
 
@@ -441,6 +491,19 @@ class WhatsApp:
         chats = [self._chat_dict(r) for r in rows]
         return {"count": len(chats), "chats": chats}
 
+    def chats_by_jids(self, jids: list[str]) -> list[sqlite3.Row]:
+        """The existing chats with these exact JIDs, in the same order."""
+        if not jids:
+            return []
+        where, params = self._chat_filter("s", None)
+        rows = db.query(
+            self.conn,
+            f"SELECT {self._CHAT_COLS} FROM ZWACHATSESSION s WHERE {where} "
+            f"AND s.ZCONTACTJID IN ({','.join('?' * len(jids))})",
+            [*params, *jids],
+        )
+        return sorted(rows, key=lambda r: jids.index(r["ZCONTACTJID"]))
+
     def resolve_chat(self, ref: str) -> sqlite3.Row:
         """Find a chat by JID, phone number or name."""
         if not ref or not str(ref).strip():
@@ -556,6 +619,42 @@ class WhatsApp:
         if not rows:
             raise NotFoundError(f"message not found: {pk}")
         return rows[0]
+
+    def find_message(self, ref) -> sqlite3.Row:
+        """One message by the number `wa messages` shows (Z_PK) or by its WhatsApp id (stanza id)."""
+        ref = str(ref).strip()
+        if not ref or (ref.isdigit() and len(ref) < 16):  # a WhatsApp id has 16 characters or more
+            return self.message_row(ref)
+        where, params = self._chat_filter("s", None)
+        rows = db.query(self.conn, f"{self._MSG_SQL} WHERE {where} AND m.ZSTANZAID = ? LIMIT 2", [*params, ref])
+        if not rows:
+            raise NotFoundError(f"message not found: {ref}")
+        if len(rows) > 1:
+            raise AmbiguousError(f"more than one message has the id {ref}; use the number in the 'id' field")
+        return rows[0]
+
+    def last_received(self, chat_pk: int, count: int) -> list[sqlite3.Row]:
+        """The newest `count` received messages of a chat (pk, stanza), without system notices. The
+        database has no read flag per message: the unread ones are the newest, as many as ZUNREADCOUNT."""
+        return db.query(
+            self.conn,
+            "SELECT Z_PK AS pk, ZSTANZAID AS stanza FROM ZWAMESSAGE WHERE ZCHATSESSION = ? "
+            f"AND COALESCE(ZISFROMME, 0) = 0 AND COALESCE(ZMESSAGETYPE, 0) != {SYSTEM_TYPE} AND ZSTANZAID IS NOT NULL "
+            "ORDER BY COALESCE(ZMESSAGEDATE, 0) DESC, Z_PK DESC LIMIT ?",
+            [chat_pk, count],
+        )
+
+    def own_reaction(self, message_pk: int) -> dict | None:
+        """The owner's reaction to a message: {emoji, at}, or None. emoji is "" after a removal."""
+        try:
+            rows = db.query(self.conn, "SELECT ZRECEIPTINFO AS info FROM ZWAMESSAGEINFO WHERE ZMESSAGE = ?", [message_pk])
+        except sqlite3.OperationalError:
+            return None
+        for r in rows:
+            found = own_reaction_from_receipt(r["info"])
+            if found:
+                return found
+        return None
 
     def message_summary(self, r: sqlite3.Row) -> dict:
         return self._msg_dict(r, with_chat=True)
